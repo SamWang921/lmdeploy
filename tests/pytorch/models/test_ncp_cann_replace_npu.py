@@ -1,18 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""NPU op-level gate for the stage-1 CANN replacements (card-restricted).
-
-Compares the torch_npu-accelerated Default*Impl NPU branches against the
-unchanged eager fp32 reference chains (the M0 Default*Impl reference).
-Run: ASCEND_RT_VISIBLE_DEVICES=<card> pytest tests/pytorch/models/test_ncp_cann_replace_npu.py
-"""
+"""Compare the Ascend operators against FP32 PyTorch references."""
 import pytest
 import torch
 
-from lmdeploy.pytorch.backends.default.concept_injection import DefaultConceptInjectionImpl
-from lmdeploy.pytorch.backends.default.residual_mlp import DefaultResidualMLPImpl
+from lmdeploy.pytorch.backends.ascend.concept_injection import AscendConceptInjectionImpl
+from lmdeploy.pytorch.backends.ascend.residual_mlp import AscendResidualMLPImpl
+from lmdeploy.pytorch.devices import DeviceContext, get_device_manager
 from lmdeploy.pytorch.models.ncp.layers import NCPNorm
 
 pytest.importorskip('torch_npu')
+if not torch.npu.is_available():
+    pytest.skip('Ascend NPU is required', allow_module_level=True)
 
 DEV = torch.device('npu')
 BF = torch.bfloat16
@@ -22,6 +20,12 @@ EPS_MLP = 1e-6
 def _rms(x, weight, eps):
     xf = x.float()
     return xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * weight.float()
+
+
+@pytest.fixture(autouse=True)
+def ascend_backend():
+    with get_device_manager().context(DeviceContext('ascend')):
+        yield
 
 
 @pytest.mark.parametrize('kind', ['standard', 'zero_centered'])
@@ -51,7 +55,7 @@ def test_ncp_norm_npu_large_rows_within_one_ulp():
 
 
 def test_concept_injection_npu_matches_reference():
-    op = DefaultConceptInjectionImpl()
+    op = AscendConceptInjectionImpl()
     g = torch.Generator().manual_seed(1)
     weight = (torch.randn(4096, generator=g) * 0.1).bfloat16().to(DEV)
     diag = (torch.randn(4096, generator=g) * 0.2).bfloat16().to(DEV)
@@ -70,7 +74,7 @@ def test_concept_injection_npu_matches_reference():
 
 def test_residual_mlp_npu_matches_eager_fp32_reference():
     torch.manual_seed(42)
-    op = DefaultResidualMLPImpl()
+    op = AscendResidualMLPImpl()
     rows, width, hidden = 16, 4096, 512
 
     def tensor(*shape):
@@ -81,7 +85,7 @@ def test_residual_mlp_npu_matches_eager_fp32_reference():
     fc1, fc2 = tensor(2 * hidden, width), tensor(width, hidden)
     got = op.forward(attention, residual, *scales, fc1, fc2, 2048)
 
-    # eager fp32 reference (the unchanged M0 Default*Impl chain, incl. the
+    # eager fp32 reference (the default PyTorch chain, incl. the
     # original fp32 silu instead of the fused aclnnSwiglu). The scales go
     # through the same bf16 `+1.0` the impl applies before its fp32 cast.
     att_scale = (scales[0] + 1.0).float()

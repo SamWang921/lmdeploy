@@ -181,7 +181,7 @@ class NCPModel(nn.Module):
         predicted, predictor_bank = predictor(
             pooled, self.mudd.routes['predictor'], layouts[1], gdn_metadata[1], mla_metadata[1],
             state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
-        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state.project_heads)
+        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state)
         for checkpoint in checkpoints:
             checkpoint.save_latest(concept_state, concepts, predictor_bank)
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)

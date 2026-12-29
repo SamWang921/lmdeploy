@@ -19,7 +19,7 @@ from lmdeploy.pytorch.kernels.ascend.types import MoeMetadata as AscendMoeMetada
 from lmdeploy.pytorch.model_inputs import get_step_ctx_manager
 from lmdeploy.utils import get_logger
 
-from ..base import ImplT
+from ..base import BuildSpec, ImplT
 from ..default import DefaultOpsBackend
 
 logger = get_logger('lmdeploy')
@@ -163,15 +163,49 @@ class AscendOpsBackend(DefaultOpsBackend):
         return 'ascend'
 
     @classmethod
-    def build_op(cls, spec, *, enable_deterministic: bool = False):
+    def build_op(cls, spec: BuildSpec[ImplT], *, enable_deterministic: bool = False) -> ImplT:
         from ..causal_conv1d import CausalConv1dBuildSpec
+        from ..concept_injection import ConceptInjectionBuildSpec
+        from ..concept_state import ConceptStateBuildSpec
+        from ..gated_delta_chunk import GatedDeltaChunkBuildSpec
         from ..gated_delta_rule import (
             GatedDeltaMetaBuildSpec,
             GatedDeltaRuleBuildSpec,
         )
+        from ..mla_projection import MLAProjectionBuildSpec
+        from ..mudd import CrossMuddBuildSpec, SelfMuddBuildSpec
         from ..ncp_sampling import NCPSamplingBuildSpec
         from ..rejection_sampling import RejectionSamplingBuildSpec
+        from ..residual_mlp import ResidualMLPBuildSpec
 
+        if isinstance(spec, SelfMuddBuildSpec):
+            from .mudd import AscendSelfMuddImpl
+
+            return cast(ImplT, AscendSelfMuddImpl(spec))
+        if isinstance(spec, CrossMuddBuildSpec):
+            from .mudd import AscendCrossMuddImpl
+
+            return cast(ImplT, AscendCrossMuddImpl(spec))
+        if isinstance(spec, ConceptStateBuildSpec):
+            from .concept_state import AscendConceptStateImpl
+
+            return cast(ImplT, AscendConceptStateImpl())
+        if isinstance(spec, MLAProjectionBuildSpec):
+            from .mla_projection import AscendMLAProjectionImpl
+
+            return cast(ImplT, AscendMLAProjectionImpl())
+        if isinstance(spec, ResidualMLPBuildSpec):
+            from .residual_mlp import AscendResidualMLPImpl
+
+            return cast(ImplT, AscendResidualMLPImpl())
+        if isinstance(spec, ConceptInjectionBuildSpec):
+            from .concept_injection import AscendConceptInjectionImpl
+
+            return cast(ImplT, AscendConceptInjectionImpl())
+        if isinstance(spec, GatedDeltaChunkBuildSpec):
+            from .gated_delta_chunk import AscendGatedDeltaChunkImpl
+
+            return cast(ImplT, AscendGatedDeltaChunkImpl(spec))
         if isinstance(spec, NCPSamplingBuildSpec):
             from .ncp_sampling import AscendNCPSamplingImpl
 

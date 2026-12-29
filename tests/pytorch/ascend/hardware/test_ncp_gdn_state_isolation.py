@@ -7,8 +7,8 @@ torch_npu = pytest.importorskip('torch_npu')
 if not torch.npu.is_available():
     pytest.skip('Ascend NPU is required', allow_module_level=True)
 
-from lmdeploy.pytorch.backends.default.gated_delta_chunk import (  # noqa: E402
-    DefaultGatedDeltaChunkImpl,
+from lmdeploy.pytorch.backends.ascend.gated_delta_chunk import (  # noqa: E402
+    AscendGatedDeltaChunkImpl,
 )
 from lmdeploy.pytorch.backends.gated_delta_chunk import (  # noqa: E402
     GatedDeltaChunkBuildSpec,
@@ -61,7 +61,7 @@ def test_gdn_npu_long_decode_slot_reuse_and_isolation():
     nk, nv, kd, vd, conv_k = 16, 32, 128, 128, 4
     hidden = 64
     spec = GatedDeltaChunkBuildSpec(nk, nv, kd, vd, conv_k, 1e-6)
-    impl = DefaultGatedDeltaChunkImpl(spec)
+    impl = AscendGatedDeltaChunkImpl(spec)
     weights = _make_weights(impl, spec, hidden)
     # State cache: pad slot 0 + request slots 1..3; default fp32 recurrent + bf16 conv.
     channels = 2 * nk * kd + nv * vd

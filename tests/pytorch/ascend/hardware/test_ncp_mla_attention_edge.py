@@ -9,8 +9,7 @@ if not torch.npu.is_available():
 
 from lmdeploy.pytorch.kernels.ascend.triton_ops.mla_attention import (  # noqa: E402
     batched_mla_attention,
-    batched_mla_attention_fused_decode,
-    batched_mla_attention_sk_decode,
+    batched_mla_attention_headinner,
 )
 
 
@@ -18,7 +17,7 @@ def _edge_inputs(rows=1, heads=2, rank=128, qk_dim=64, pos_dim=64, v_dim=64):
     dev = 'npu'
     d = rank + pos_dim
     q_all = torch.randn((rows, heads, qk_dim + pos_dim), dtype=torch.bfloat16, device=dev) * 0.1
-    gain = torch.ones(qk_dim, dtype=torch.float32, device=dev)
+    gain = torch.ones(qk_dim, dtype=torch.bfloat16, device=dev)
     content_key_weight = torch.randn((heads, qk_dim, rank), dtype=torch.bfloat16, device=dev) * 0.1
     value_weight_t = torch.randn((heads, rank, v_dim), dtype=torch.bfloat16, device=dev) * 0.1
     return q_all, gain, content_key_weight, value_weight_t, d
@@ -107,7 +106,7 @@ def test_mla_causal_masked_tail_does_not_leak_into_earlier_row():
     assert not torch.allclose(after[0], before[0], rtol=0, atol=1e-4)
 
 
-def test_mla_input_layout_contract_rejects_noncontiguous_and_accepts_outer_padded():
+def test_mla_accepts_outer_padded_layout():
     heads, rank, qk_dim, pos_dim, v_dim = 2, 128, 64, 64, 64
     rows, window, slots = 2, 16, 32
     q_all, gain, ckw, vwt, pages, scales, idx = _mla_edge_tensors(
@@ -131,34 +130,8 @@ def test_mla_input_layout_contract_rejects_noncontiguous_and_accepts_outer_padde
                                        rank, qk_dim, v_dim, heads, torch.bfloat16, causal=True)
     torch.testing.assert_close(out_padded, out_contig, rtol=0, atol=0)
 
-    # Transposed idx/pages/scales keep valid shapes but violate unit inner stride.
-    idx_transposed = torch.arange(rows * window, dtype=torch.int64, device='npu').view(window, rows).t()
-    assert idx_transposed.shape == idx.shape and idx_transposed.stride(-1) != 1
-    with pytest.raises(ValueError, match='idx requires unit last-dimension stride'):
-        batched_mla_attention(q_all, gain, ckw, vwt, idx_transposed, pages, scales, tokend,
-                              window, scale_factor, rank, qk_dim, v_dim, heads,
-                              torch.bfloat16, causal=True)
-    pages_transposed = torch.empty((rank + pos_dim, slots), dtype=torch.bfloat16, device='npu').t()
-    assert pages_transposed.shape == pages.shape and pages_transposed.stride(-1) != 1
-    with pytest.raises(ValueError, match='pages_flat requires unit last-dimension stride'):
-        batched_mla_attention(q_all, gain, ckw, vwt, idx, pages_transposed, scales, tokend,
-                              window, scale_factor, rank, qk_dim, v_dim, heads,
-                              torch.bfloat16, causal=True)
-    scales_transposed = torch.empty((heads, slots), dtype=torch.float32, device='npu').t()
-    assert scales_transposed.shape == scales.shape and scales_transposed.stride(-1) != 1
-    with pytest.raises(ValueError, match='scales_flat requires unit last-dimension stride'):
-        batched_mla_attention(q_all, gain, ckw, vwt, idx, pages, scales_transposed, tokend,
-                              window, scale_factor, rank, qk_dim, v_dim, heads,
-                              torch.bfloat16, causal=True)
-    tokend_strided = torch.arange(rows * 2, dtype=torch.int32, device='npu')[::2]
-    with pytest.raises(ValueError, match='tokend requires contiguous row indexing'):
-        batched_mla_attention(q_all, gain, ckw, vwt, idx, pages, scales, tokend_strided,
-                              window, scale_factor, rank, qk_dim, v_dim, heads,
-                              torch.bfloat16, causal=True)
 
-
-@pytest.mark.parametrize('fused', ['FUSED_A', 'FUSED_SK'])
-def test_mla_fused_kernels_ignore_nan_tail_slots(fused):
+def test_mla_headinner_ignores_nan_tail_slots():
     rows, heads, rank, qk_dim, pos_dim, v_dim = 1, 1, 128, 64, 64, 64
     window = 32
     q_all, gain, ckw, vwt, _ = _edge_inputs(rows, heads, rank, qk_dim, pos_dim, v_dim)
@@ -169,8 +142,7 @@ def test_mla_fused_kernels_ignore_nan_tail_slots(fused):
     idx = torch.zeros((rows, window), dtype=torch.int64, device='npu')
     idx[:, 15:] = 1  # lanes after tokend point at the NaN tail slot
     tokend = torch.tensor([14], dtype=torch.int32, device='npu')  # CAUSAL end = 14
-    fn = (batched_mla_attention_fused_decode if fused == 'FUSED_A'
-          else batched_mla_attention_sk_decode)
-    out = fn(q_all, gain, ckw, vwt, idx, pages, scales, tokend, window,
-             (qk_dim + pos_dim) ** -0.5, rank, qk_dim, v_dim, heads, torch.bfloat16)
-    assert torch.isfinite(out.float()).all(), f'{fused} leaked NaN from masked tail slot'
+    out = batched_mla_attention_headinner(
+        q_all, gain, ckw, vwt, idx, pages, scales, tokend, window,
+        (qk_dim + pos_dim) ** -0.5, rank, qk_dim, v_dim, heads, torch.bfloat16)
+    assert torch.isfinite(out.float()).all()

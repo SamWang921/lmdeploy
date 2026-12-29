@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.attention import AttentionMetadata
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
@@ -18,6 +18,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
 )
 from lmdeploy.pytorch.backends.mla_projection import MLAProjectionWeights
 from lmdeploy.pytorch.backends.mudd import SelfMuddInputNorm
+from lmdeploy.pytorch.backends.norm import RMSNormBuildSpec
 from lmdeploy.pytorch.engine.cache_engine.schema import BlockCacheRequest
 from lmdeploy.pytorch.nn.gated_delta import GatedDeltaChunk
 from lmdeploy.pytorch.nn.linear import build_linear
@@ -66,7 +67,6 @@ def _piecewise_boundary_for_backend(forward, backend_name):
 
 
 def _piecewise_boundary(forward):
-    from lmdeploy.pytorch.backends import get_backend
     return _piecewise_boundary_for_backend(forward, get_backend().get_name())
 
 
@@ -95,6 +95,8 @@ class NCPNorm(nn.Module):
         self.register_buffer('gain', None, persistent=False)
         self.eps = eps
         self.kind = kind
+        backend = get_backend()
+        self.norm_impl = None if backend.get_name() == 'cuda' else backend.build_op(RMSNormBuildSpec(width, eps))
 
     def effective_gain(self):
         return self.gain if self.gain is not None else self.weight + 1.0
@@ -103,18 +105,12 @@ class NCPNorm(nn.Module):
         weight = self.weight if self.kind == 'standard' else self.effective_gain()
         if hidden.device.type == 'cuda':
             return F.rms_norm(hidden, (hidden.shape[-1],), weight, self.eps)
-        if hidden.device.type == 'npu' and _envs.ncp_norm_npu_fast:
-            # aclnnRmsNorm keeps fp32 accumulation internally and was verified
-            # bit-identical to this eager fp32 chain on bf16 outputs (op-level
-            # probe, eps 1e-5/1e-6, rows 1..1024: only 1-8 / 4M last-ulp mean
-            # reduction diffs at 1024 rows). Replaces the 7-kernel
-            # Cast/Pow/Mean/Add/Rsqrt/Mul/Mul chain (~0.15ms -> ~0.04ms/call).
-            # NCP_NORM_NPU_FAST=0 kill-switch restores the eager chain.
-            from lmdeploy.pytorch.backends.default.rms_norm_fusion import fused_rms_norm
-            return fused_rms_norm(hidden, weight.to(hidden.dtype), self.eps)
+        if hidden.device.type != 'cpu' and self.norm_impl is not None:
+            return self.norm_impl.forward(hidden, weight.to(hidden.dtype))
         hidden_f = hidden.float()
         inv_rms = torch.rsqrt(hidden_f.square().mean(-1, keepdim=True) + self.eps)
         return (hidden_f * inv_rms * weight.float()).to(hidden.dtype)
+
 
 class NCPGatedDeltaNet(nn.Module):
     """Projection, depthwise convolution and gate parameters for one GDN
@@ -350,7 +346,6 @@ class NCPMLAttention(nn.Module):
     def prepare_norm_gains(self):
         refresh_buffer(self.q_norm, 'gain', self.q_norm.weight + 1.0)
         refresh_buffer(self.kv_norm, 'gain', self.kv_norm.weight + 1.0)
-        self.mla_projection.prepare_weights(self._projection_weights())
 
     def prepare_key_projection(self):
         """Extract the K-only projection for new decode rows; preserve captured

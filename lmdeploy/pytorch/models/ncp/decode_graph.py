@@ -201,12 +201,12 @@ class NCPGraphMixin(CudaGraphMixin):
         """Return whole-model decode capture sizes in text requests."""
         return text_capture_sizes(max_batch)
 
-    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
+    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None, *, prefill_sizes=None):
         """Yield prefill lengths and paired text and concept decode warmup
         samples."""
         if prefill_cap:
             prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
-            for rows in prefill_capture_sizes(prefill_cap):
+            for rows in prefill_sizes or prefill_capture_sizes(prefill_cap):
                 yield (0,), (rows,), False
             hopper = (get_backend().get_name() == 'cuda' and torch.cuda.is_available()
                       and torch.cuda.get_device_capability() == (9, 0))
@@ -240,29 +240,7 @@ class NCPGraphMixin(CudaGraphMixin):
                                          max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
-    # Whole-model decode buffers/hooks (make_buffers_cudagraph /
-    # fill_buffers_cudagraph / update_context_cudagraph) are backend-agnostic:
-    # on ascend the base CudaGraphMixin already dispatches them to the ascend
-    # graph runner (models/utils/cudagraph.py is_ascend branches), so the gate
-    # only needs to check the request-shape conditions below.
     _graph_backends = ('cuda', 'ascend')
-
-    def _dynamic_window_eligible(self) -> bool:
-        """Whether the compact MLA decode path will actually dispatch the
-        dynamic-window kernel inside the captured graph (device kv_seqlens /
-        block-table). Mirrors the MLA dispatch predicate so the graph gate can
-        never admit a long-context graph when Triton/the dynamic kernel is
-        unavailable and the static read-window path would truncate KV."""
-        config = getattr(self, 'config', None)
-        if config is None:
-            return False
-        from lmdeploy.pytorch.backends.default.mla_projection import (
-            dynamic_window_decode_available,
-        )
-        rank = int(getattr(config, 'kv_lora_rank', 0) or 0)
-        pos_dim = int(getattr(config, 'qk_pos_emb_head_dim', 0) or 0)
-        return dynamic_window_decode_available(rank, pos_dim, device_type='npu',
-                                               dtype=torch.bfloat16)
 
     def support_cuda_graph(self, **kwargs):
         """Check that all text requests and active concept requests can use
@@ -276,18 +254,12 @@ class NCPGraphMixin(CudaGraphMixin):
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
         if get_backend().get_name() == 'ascend':
-            # With the dynamic-window MLA decode kernels the captured graph
-            # reads the fill-refreshed device kv_seqlens/blocks at replay, so
-            # sequence length is no longer part of the graph key (only the
-            # page-table capacity must fit the captured buffer). Keep the
-            # legacy static read-window gate for shapes/configs that do not
-            # take the dynamic path or when explicitly disabled.
-            if not self._dynamic_window_eligible():
-                from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
-                window = graph_read_window()
-                if max(data.text.history_lengths, default=0) + 1 > window:
-                    return False
-                if max(data.concept.history_lengths, default=0) + 1 > window:
+            from lmdeploy.pytorch.backends.ascend.graph_utils import graph_read_window
+
+            longest = max(max(data.text.history_lengths, default=0), max(data.concept.history_lengths, default=0))
+            if longest + 1 > graph_read_window():
+                attention = self.model.encoder.mla_attention
+                if not attention.compact_cache or not attention.mla_projection.supports_dynamic_decode(self.config):
                     return False
         return (kwargs['input_ids'].numel() == len(data.text.query_lengths)
                 and all(q == 1 for q in data.text.query_lengths)

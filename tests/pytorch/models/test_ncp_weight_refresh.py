@@ -4,13 +4,13 @@ from types import SimpleNamespace
 
 import torch
 
-from lmdeploy.pytorch.backends.default import mla_projection as mla_mod
-from lmdeploy.pytorch.backends.default.concept_injection import DefaultConceptInjectionImpl
-from lmdeploy.pytorch.backends.default.residual_mlp import DefaultResidualMLPImpl
+from lmdeploy.pytorch.backends.ascend import mla_projection as mla_mod
+from lmdeploy.pytorch.backends.ascend.concept_injection import AscendConceptInjectionImpl
+from lmdeploy.pytorch.backends.ascend.residual_mlp import AscendResidualMLPImpl
 
 
 def test_residual_mlp_scale_cache_refresh():
-    impl = DefaultResidualMLPImpl()
+    impl = AscendResidualMLPImpl()
     a = torch.zeros(4)
     p = torch.ones(4)
     m = torch.full((4, ), 2.0)
@@ -24,7 +24,7 @@ def test_residual_mlp_scale_cache_refresh():
 
 
 def test_concept_injection_cache_refresh():
-    impl = DefaultConceptInjectionImpl()
+    impl = AscendConceptInjectionImpl()
     weight = torch.zeros(4)
     diagonal = torch.ones(4)
     with torch.inference_mode():
@@ -36,9 +36,7 @@ def test_concept_injection_cache_refresh():
         assert torch.equal(impl._scale_f32, torch.full((4, ), 3.0))
 
 
-def test_mla_contig_value_weight_per_impl_cache_and_refresh(monkeypatch):
-    # No module-global id()-keyed cache (leaked under inference_mode views).
-    assert not hasattr(mla_mod, '_CONTIG_WEIGHT_CACHE')
+def test_mla_value_weight_view_reflects_reload():
     heads, qk_dim, pos_dim, v_dim, rank = 2, 4, 4, 4, 8
     q_up = torch.zeros((heads * (qk_dim + pos_dim), 8), dtype=torch.bfloat16)
     kv_up = torch.randn((heads * (qk_dim + v_dim), rank), dtype=torch.bfloat16)
@@ -49,23 +47,21 @@ def test_mla_contig_value_weight_per_impl_cache_and_refresh(monkeypatch):
         kv_norm=torch.zeros(rank),
         kv_up=kv_up,
     )
-    impl = mla_mod.DefaultMLAProjectionImpl()
-    from lmdeploy.pytorch import envs as _envs
-    monkeypatch.setattr(_envs, 'ncp_mla_contig_weights', True)
+    impl = mla_mod.AscendMLAProjectionImpl()
     with torch.inference_mode():
         first = impl._value_weight_t(weights)
         ptr = first.data_ptr()
+        assert first.untyped_storage().data_ptr() == kv_up.untyped_storage().data_ptr()
         second = impl._value_weight_t(weights)
         assert second.data_ptr() == ptr
         kv_up.data.copy_(torch.ones_like(kv_up))
-        impl.prepare_weights(weights)
         assert impl._value_weight_t(weights).data_ptr() == ptr
         torch.testing.assert_close(impl._value_weight_t(weights).float(),
                                    torch.ones(heads, rank, v_dim))
 
 
 def test_weight_cache_refresh_stability_20_rounds_under_inference_mode():
-    impl = DefaultResidualMLPImpl()
+    impl = AscendResidualMLPImpl()
     a = torch.zeros(4)
     p = torch.zeros(4)
     m = torch.zeros(4)

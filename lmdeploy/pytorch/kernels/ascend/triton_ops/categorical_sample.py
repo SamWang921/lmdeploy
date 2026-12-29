@@ -1,3 +1,4 @@
+# Copyright (c) OpenMMLab. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton categorical sampling operator for Ascend NPU."""
@@ -7,6 +8,7 @@
 #   (Apache-2.0, Copyright (c) 2025 Huawei Technologies Co., Ltd.)
 # Replaces the pure-PyTorch NCP Gumbel sampler fallback on Ascend NPU.
 from collections.abc import Callable
+from functools import lru_cache
 
 import torch
 import triton
@@ -27,6 +29,7 @@ _FINE_BLOCK_SIZE = 1024
 _NUM_FINE_BLOCKS = _COARSE_BLOCK_SIZE // _FINE_BLOCK_SIZE
 
 
+@lru_cache(maxsize=1)
 def _get_vectorcore_num() -> int:
     try:
         return int(get_vectorcore_num())
@@ -39,17 +42,17 @@ def _get_vectorcore_num() -> int:
 # Stage 2: select coarse/fine blocks from metadata and sample one token.
 @triton.jit(
     do_not_specialize=[
-        "block_argmax_stride",
-        "block_max_stride",
-        "block_mass_stride",
-        "fine_mass_stride_0",
-        "fine_mass_stride_1",
-        "logits_cache_stride_0",
-        "logits_cache_stride_1",
-        "logits_stride",
-        "num_tokens",
-        "vocab_size",
-        "num_blocks",
+        'block_argmax_stride',
+        'block_max_stride',
+        'block_mass_stride',
+        'fine_mass_stride_0',
+        'fine_mass_stride_1',
+        'logits_cache_stride_0',
+        'logits_cache_stride_1',
+        'logits_stride',
+        'num_tokens',
+        'vocab_size',
+        'num_blocks',
     ]
 )
 def _categorical_prepare_mass_kernel(
@@ -100,7 +103,7 @@ def _categorical_prepare_mass_kernel(
 
         offsets = block_idx * COARSE_BLOCK_SIZE + lanes
         mask = offsets < vocab_size
-        logits = tl.load(logits_ptr + token_idx * logits_stride + offsets, mask=mask, other=float("-inf")).to(
+        logits = tl.load(logits_ptr + token_idx * logits_stride + offsets, mask=mask, other=float('-inf')).to(
             tl.float32
         )
 
@@ -122,7 +125,7 @@ def _categorical_prepare_mass_kernel(
             logits = logits / temp
 
         block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
-        has_mass = block_max > float("-inf")
+        has_mass = block_max > float('-inf')
         safe_block_max = tl.where(has_mass, block_max, 0.0)
 
         weights = tl.where(mask & (temp != 0.0) & has_mass, tl.exp(logits - safe_block_max), 0.0)
@@ -144,15 +147,15 @@ def _categorical_prepare_mass_kernel(
 
 @triton.jit(
     do_not_specialize=[
-        "block_argmax_stride",
-        "block_max_stride",
-        "block_mass_stride",
-        "fine_mass_stride_0",
-        "fine_mass_stride_1",
-        "logits_stride",
-        "num_tokens",
-        "vocab_size",
-        "num_blocks",
+        'block_argmax_stride',
+        'block_max_stride',
+        'block_mass_stride',
+        'fine_mass_stride_0',
+        'fine_mass_stride_1',
+        'logits_stride',
+        'num_tokens',
+        'vocab_size',
+        'num_blocks',
     ]
 )
 def _categorical_sample_kernel(
@@ -203,7 +206,7 @@ def _categorical_sample_kernel(
         block_max = tl.load(
             block_max_ptr + token_idx * block_max_stride + block_ids,
             mask=valid_block_mask,
-            other=float("-inf"),
+            other=float('-inf'),
         ).to(tl.float32)
         greedy_block = tl.argmax(block_max, axis=0)
         greedy_token = tl.load(block_argmax_ptr + token_idx * block_argmax_stride + greedy_block)
@@ -214,10 +217,10 @@ def _categorical_sample_kernel(
             other=0.0,
         ).to(tl.float32)
         global_max = tl.max(
-            tl.where(valid_block_mask & is_random, block_max, float("-inf")),
+            tl.where(valid_block_mask & is_random, block_max, float('-inf')),
             axis=0,
         )
-        safe_global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
+        safe_global_max = tl.where(global_max > float('-inf'), global_max, 0.0)
         block_mass = stored_mass * tl.exp(block_max - safe_global_max)
         block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
         total_mass = tl.sum(block_mass, axis=0)
@@ -298,7 +301,7 @@ def _categorical_sample_kernel(
         token_mask = token_ids < vocab_size
         active_token_mask = token_mask & is_random & has_total_mass
         logits = tl.load(
-            logits_ptr + token_idx * logits_stride + token_ids, mask=active_token_mask, other=float("-inf")
+            logits_ptr + token_idx * logits_stride + token_ids, mask=active_token_mask, other=float('-inf')
         ).to(tl.float32)
         if APPLY_TEMPERATURE:
             safe_temp = tl.where(is_random, temp, 1.0)
@@ -352,7 +355,7 @@ def _categorical_sample(
     `apply_temperature`, matching the upstream gumbel_sample contract.
     """
     if use_fp64:
-        raise NotImplementedError("FP64 categorical sampling is not supported on NPU.")
+        raise NotImplementedError('FP64 categorical sampling is not supported on NPU.')
 
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
@@ -362,8 +365,8 @@ def _categorical_sample(
     num_tokens, vocab_size = logits.shape
     if logits_cache is not None:
         assert logits_cache.size(-1) >= vocab_size, (
-            f"draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower "
-            f"than the sampled logits ({vocab_size}). Cached logits would be truncated."
+            f'draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower '
+            f'than the sampled logits ({vocab_size}). Cached logits would be truncated.'
         )
     if num_tokens == 0:
         return torch.empty(0, dtype=torch.int64, device=logits.device)
@@ -464,9 +467,9 @@ def _categorical_sample_main(
     # per-row mapping. The NPU kernels index the cache by request state and
     # support neither sharding nor a row mapping.
     if logits_cache_row_mapping is not None:
-        raise NotImplementedError("Batch-sharded draft logits are not supported on NPU.")
+        raise NotImplementedError('Batch-sharded draft logits are not supported on NPU.')
     if logits_cache_source is not None:
-        raise NotImplementedError("A separate draft-logits cache source is not supported on NPU.")
+        raise NotImplementedError('A separate draft-logits cache source is not supported on NPU.')
     if bias is not None:
         # DSpark main (#64476) may defer its Markov bias to the sampler. Match
         # the upstream logits-dtype rounding before temperature, sampling and

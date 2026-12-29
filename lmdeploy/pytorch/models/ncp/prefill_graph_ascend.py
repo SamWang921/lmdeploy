@@ -62,22 +62,13 @@ class AscendNCPStageGraph:
         if bucket is None:
             count_failsoft('bucket_mismatch', f'stage={stack.stage} rows={n} buckets={self.buckets}')
             return eager()
-        # Plan-variant keying (it791): the decoder stack runs two different
-        # algorithms depending on `concept_rows` (eager serving uses the
-        # indexed compact geometry with source_rows gathers; warmup's dummy
-        # metadata has no concepts and traces the unindexed full-row branch).
-        # Keying only by bucket would let an indexed serving call silently
-        # replay the unindexed warmup plan - replay would even drop the
-        # trailing concept_rows input - producing wrong hidden rows with no
-        # error. Key each variant separately; a serving hit on a missing
-        # variant fails soft to the eager stack.
+        # Indexed decoder plans consume a compact source bank and an additional row map.
         indexed = concept_rows is not None
         descriptor = (bucket, indexed)
         if descriptor in self._dead_descriptors:
-            # Poisoned earlier this process (only this exact variant key);
-            # already counted at capture time.
             return eager()
-        if not self.manager.has_plan(descriptor) and not is_preparing_prefill():
+        has_plan = self.manager.has_plan(descriptor)
+        if not has_plan and not is_preparing_prefill():
             count_failsoft('no_plan',
                            f'stage={stack.stage} bucket={bucket} indexed={indexed} serving hit without plan')
             return eager()
@@ -99,7 +90,6 @@ class AscendNCPStageGraph:
             capacities.append(bucket)
         args = dict(inputs=inputs, capacities=capacities, indexed=indexed,
                     layout=replace(layout, num_rows=bucket), frame=frame)
-        has_plan = self.manager.has_plan(descriptor)
         with piecewise_graph_execution(n, bucket):
             if has_plan:
                 # Replay is outside the fail-soft eager retry: a replay
@@ -132,9 +122,7 @@ class AscendNCPStageGraph:
         bucket = self._bucket(rows)
         if bucket is None:
             return rows
-        # Variant-keyed plans (it791): metadata-time accounting cannot know
-        # which variant serving will need, so credit the padding only when
-        # some variant of this bucket holds a plan.
+        # The metadata planner does not know which variant will run yet.
         return bucket if any(self.manager.has_plan((bucket, v)) for v in (True, False)) else rows
 
     def _bucket(self, rows):
@@ -193,9 +181,6 @@ class AscendNCPStageGraph:
         bindings."""
 
         def bind(static):
-            # it791: a length mismatch would silently drop trailing inputs
-            # (e.g. concept_rows) and replay a foreign geometry; fail loudly
-            # so the caller's fail-soft path falls back to eager instead.
             if len(static) != len(args['inputs']):
                 raise ValueError(f'plan holds {len(static)} inputs but the call passes '
                                  f'{len(args["inputs"])} (indexed={args["indexed"]})')

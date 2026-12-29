@@ -27,13 +27,7 @@ def _is_sparse_attention(graph_meta: CudaGraphMeta) -> bool:
 
 def _make_prefill_stage_graphs(model: torch.nn.Module, cache_config: CacheConfig,
                                backend_config: BackendConfig):
-    """Create NCP piecewise prefill stage graphs for the ascend runtime.
-
-    Fail-soft: returns None (eager prefill) unless NCP_PREFILL_PIECEWISE is on
-    (default on since 2026-12-24 ABBA bench; set NCP_PREFILL_PIECEWISE=0 to
-    disable), the backend is not in eager mode, and the model exposes an ascend
-    prefill-stage factory. Any construction error also degrades to None.
-    """
+    """Build stage graphs when the model supports Ascend piecewise prefill."""
     if not _envs.ncp_prefill_piecewise:
         return None
     if backend_config.eager_mode:
@@ -467,25 +461,14 @@ class AscendGraphRunner(GraphRunner):
         return getattr(self.model, 'support_cuda_graph', _false)
 
     def get_stateful_graph_samples(self):
-        """No-arg sample wrapper for ModelAgent warmup, mirroring the CUDA
-        runner.
-
-        Runs stateful-model warmup samples (e.g. NCP prefill/decode buckets)
-        through the real forward so decode graphs capture while the worker is
-        quiescent. Without this the post-cache warmup skipped the
-        ``warmup_stateful_graphs`` branch entirely and every decode bucket was
-        lazily captured at first serving use, leaking dirty static-buffer
-        sampler outputs into the response stream. The prefill sample cap is
-        nonzero only when NCP piecewise prefill stage graphs were created
-        (NCP_PREFILL_PIECEWISE=1); otherwise it stays 0 (decode buckets only),
-        as before.
-        """
+        """Warm the configured prefill buckets before capturing decode graphs."""
         samples = getattr(self.model, 'get_stateful_graph_samples', None)
         if samples is None or self.backend_config.eager_mode:
             return ()
         prefill_cap = self._prefill_cap if self._stage_graphs else 0
         if hasattr(self.model, 'get_default_decode_capture_sizes'):
-            return samples(self.cache_config.max_batches, prefill_cap, self.get_capture_batch_sizes())
+            return samples(self.cache_config.max_batches, prefill_cap, self.get_capture_batch_sizes(),
+                           prefill_sizes=self.get_prefill_warmup_token_sizes())
         return samples(self.cache_config.max_batches, prefill_cap)
 
     def _get_capture_tokens(self, batch_size: int):
@@ -560,6 +543,9 @@ class AscendGraphRunner(GraphRunner):
         # the captured batch so the key matches what make_buffers_cudagraph
         # allocates for models with model-owned page tables (e.g. NCP).
         pages_per_request = (self.num_blocks + max_batches - 1) // max_batches
+        if 'ncp_metadata' in kwargs:
+            # A changed read policy must never reuse a graph with a shorter static window.
+            graph_key += (_envs.ncp_mla_dyn_window, _envs.ncp_graph_window)
         graph_key = graph_key + self.model.get_cudagraph_extra_key(
             pages_per_request=pages_per_request, **kwargs)
         is_decoding_or_multi_token_decoding = graph_key[1]

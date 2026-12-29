@@ -1,11 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from dataclasses import fields
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from lmdeploy.pytorch.backends.ascend import mla_projection as ascend_mla
 from lmdeploy.pytorch.model_inputs import SequenceInfo
+from lmdeploy.pytorch.models.ncp import decode_graph
 from lmdeploy.pytorch.models.ncp.decode_graph import (
     NCPDecodeGraphInputs,
     covering_page_graph,
@@ -14,7 +17,9 @@ from lmdeploy.pytorch.models.ncp.decode_graph import (
     text_capture_sizes,
     warmup_decode_samples,
 )
+from lmdeploy.pytorch.models.ncp.layers import NCPMLAttention
 from lmdeploy.pytorch.models.ncp.metadata import NCPMetadata
+from lmdeploy.pytorch.nn.attention import Attention
 
 
 def test_covering_graph_preserves_execution_layout_and_both_page_widths():
@@ -87,27 +92,25 @@ def test_decode_warmup_covers_both_clocks_and_respects_capacity():
     assert len(list(warmup_decode_samples(text_capture_sizes(1024)))) == 66
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA paged attention and graph buffer binding')
-@pytest.mark.parametrize('compact', [True, False])
+@pytest.mark.parametrize(('device', 'compact'), [
+    ('cpu', True),
+    pytest.param('cuda', True, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA graph binding')),
+    pytest.param('cuda', False, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA paged attention')),
+])
 @pytest.mark.parametrize('active_concepts', [0, 3])
 @pytest.mark.parametrize('reserved_pages', [0, 140])
-def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserved_pages, monkeypatch):
-    from functools import partial
-
-    from lmdeploy.pytorch.models.ncp.layers import NCPMLAttention
-    from lmdeploy.pytorch.nn.attention import Attention
-
-    attention = Attention(24, 256, paged_prefill=True, num_splits=1, device='cuda')
+def test_decode_refills_captured_rows_and_pages(device, compact, active_concepts, reserved_pages, monkeypatch):
+    attention = None if compact else Attention(24, 256, paged_prefill=True, num_splits=1, device=device)
     layer = SimpleNamespace(attention=attention, compact_cache=compact, _get_attention=lambda device: attention)
     layer.prepare_metadata = partial(NCPMLAttention.prepare_metadata, layer)
     layer._compact_attention_metadata = partial(NCPMLAttention._compact_attention_metadata, layer)
     stack = SimpleNamespace(layers=[SimpleNamespace(attention=layer)] * 4, mla_attention=layer)
-    rotary = SimpleNamespace(inv_freq=torch.ones(32, dtype=torch.float32, device='cuda'), mscale=1.0)
+    rotary = SimpleNamespace(inv_freq=torch.ones(32, dtype=torch.float32, device=device), mscale=1.0)
     model = SimpleNamespace(model=SimpleNamespace(encoder=stack, decoder=stack, predictor=stack), rotary=rotary)
-    table = torch.arange(8 * 80, device='cuda', dtype=torch.int32).reshape(8, 80)
+    table = torch.arange(8 * 80, device=device, dtype=torch.int32).reshape(8, 80)
     if active_concepts and compact:
         # Wider than a kernel tile on both clocks, with partially used final tiles in the source.
-        table = torch.arange(8 * 640, device='cuda', dtype=torch.int32).reshape(8, 640)
+        table = torch.arange(8 * 640, device=device, dtype=torch.int32).reshape(8, 640)
     bindings = None
     if not compact:
         # Give every scheduler byte a deterministic value so stale output is observable even
@@ -164,10 +167,6 @@ def test_decode_refills_captured_rows_and_pages(compact, active_concepts, reserv
 
 
 def test_support_cuda_graph_allows_cuda_and_ascend_backends(monkeypatch):
-    from types import SimpleNamespace
-
-    from lmdeploy.pytorch.models.ncp import decode_graph
-
     mixin = decode_graph.NCPGraphMixin()
     meta = SimpleNamespace(
         text=SimpleNamespace(query_lengths=(1,), history_lengths=(4,)),
@@ -189,8 +188,8 @@ def test_support_cuda_graph_history_window_is_ascend_only(monkeypatch, backend_n
     CUDA's compact MLA guards history per call, so long requests must keep using the CUDA decode graph instead of
     silently falling back to eager.
     """
-    from lmdeploy.pytorch import envs as _envs
-    from lmdeploy.pytorch.models.ncp import decode_graph as _dg
+    def make_geometry(rank, pos):
+        return SimpleNamespace(kv_lora_rank=rank, qk_pos_emb_head_dim=pos)
 
     def build_meta(history):
         return SimpleNamespace(
@@ -199,83 +198,39 @@ def test_support_cuda_graph_history_window_is_ascend_only(monkeypatch, backend_n
         )
 
     def support(history, window, *, dynamic=False):
-        monkeypatch.setattr(_envs, 'ncp_graph_window', window, raising=False)
+        monkeypatch.setenv('NCP_GRAPH_WINDOW', str(window))
         meta = build_meta(history)
         kw = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
-        monkeypatch.setattr(_dg, 'get_backend',
+        monkeypatch.setattr(decode_graph, 'get_backend',
                             lambda: SimpleNamespace(get_name=lambda: backend_name))
-        mixin = _dg.NCPGraphMixin()
-        if dynamic:
-            mixin.config = SimpleNamespace(kv_lora_rank=512, qk_pos_emb_head_dim=64)
+        mixin = decode_graph.NCPGraphMixin()
+        mixin.config = SimpleNamespace(kv_lora_rank=512 if dynamic else 8, qk_pos_emb_head_dim=64)
+        attention = SimpleNamespace(compact_cache=True, mla_projection=ascend_mla.AscendMLAProjectionImpl())
+        mixin.model = SimpleNamespace(encoder=SimpleNamespace(mla_attention=attention))
         return mixin.support_cuda_graph(**kw)
 
     assert support(100, 2048) is True
     assert support(2047, 2048) is True
     # Dynamic-window eligibility also requires compatible MLA geometry.
-    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
-    mixin_small = _dg.NCPGraphMixin()
-    mixin_small.config = SimpleNamespace(kv_lora_rank=8, qk_pos_emb_head_dim=64)
-    assert mixin_small._dynamic_window_eligible() is False
-    mixin_ok = _dg.NCPGraphMixin()
-    mixin_ok.config = SimpleNamespace(kv_lora_rank=512, qk_pos_emb_head_dim=64)
-    assert mixin_ok._dynamic_window_eligible() is True
-    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', False, raising=False)
-    assert mixin_ok._dynamic_window_eligible() is False
-    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
+    monkeypatch.setenv('NCP_MLA_DYN_WINDOW', '1')
+    impl = ascend_mla.AscendMLAProjectionImpl()
+    assert not impl.supports_dynamic_decode(make_geometry(8, 64))
+    assert not impl.supports_dynamic_decode(make_geometry(384, 64))
+    assert not impl.supports_dynamic_decode(make_geometry(512, 192))
+    assert impl.supports_dynamic_decode(make_geometry(512, 64))
     if backend_name == 'cuda':
         # No session-length gate on CUDA.
         assert support(2048, 2048) is True
         assert support(4096, 2048) is True
     else:
-        monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', False, raising=False)
+        monkeypatch.setenv('NCP_MLA_DYN_WINDOW', '0')
         # The static read window keeps longer requests on the eager path.
         assert support(2048, 2048) is False
         assert support(4096, 2048) is False
         # Dynamic-window compact MLA graph has no sequence-length gate.
-        monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
+        monkeypatch.setenv('NCP_MLA_DYN_WINDOW', '1')
         assert support(2048, 2048, dynamic=True) is True
         assert support(4096, 2048, dynamic=True) is True
         assert support(16384, 2048, dynamic=True) is True
-
-
-def test_dynamic_window_eligibility_matches_kernel_dispatch(monkeypatch):
-    """Graph gate and MLA dispatch must agree on the dynamic kernel path.
-
-    With NCP_MLA_TRITON=0 (or a missing dynamic kernel) the MLA forward
-    dispatches the static read-window path; the graph gate must then reject
-    long contexts instead of capturing a graph that silently truncates KV.
-    """
-    from types import SimpleNamespace
-
-    from lmdeploy.pytorch import envs as _envs
-    from lmdeploy.pytorch.backends.default import mla_projection as _mp
-    from lmdeploy.pytorch.models.ncp import decode_graph as _dg
-
-    monkeypatch.setattr(_envs, 'ncp_mla_dyn_window', True, raising=False)
-    monkeypatch.setattr(_envs, 'ncp_mla_triton', True, raising=False)
-    monkeypatch.setattr(_envs, 'ncp_graph_window', 2048, raising=False)
-    monkeypatch.setattr(_mp, '_HAS_DYN_MLA', True)
-    monkeypatch.setattr(_dg, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'ascend'))
-
-    mixin = _dg.NCPGraphMixin()
-    mixin.config = SimpleNamespace(kv_lora_rank=512, qk_pos_emb_head_dim=64)
-    assert mixin._dynamic_window_eligible() is True
-    assert _mp.dynamic_window_decode_available(512, 64) is True
-
-    # Triton kill switch: dispatch uses the static path, so eligibility is off.
-    monkeypatch.setattr(_envs, 'ncp_mla_triton', False, raising=False)
-    assert _mp.dynamic_window_decode_available(512, 64) is False
-    assert mixin._dynamic_window_eligible() is False
-    meta = SimpleNamespace(
-        text=SimpleNamespace(query_lengths=(1,), history_lengths=(4096,)),
-        concept=SimpleNamespace(history_lengths=(4,)),
-    )
-    kw = dict(input_ids=torch.tensor([[1]]), ncp_metadata=meta, is_dummy=False, inputs_embeds=None)
-    assert mixin.support_cuda_graph(**kw) is False
-
-    # Missing dynamic kernel has the same effect even with Triton enabled.
-    monkeypatch.setattr(_envs, 'ncp_mla_triton', True, raising=False)
-    monkeypatch.setattr(_mp, '_HAS_DYN_MLA', False)
-    monkeypatch.setattr(_mp, '_dynamic_decode_fn', None)
-    assert mixin._dynamic_window_eligible() is False
-    assert mixin.support_cuda_graph(**kw) is False
+        monkeypatch.setattr(ascend_mla, 'batched_mla_attention_dynamic_decode', None)
+        assert support(2048, 2048, dynamic=True) is False

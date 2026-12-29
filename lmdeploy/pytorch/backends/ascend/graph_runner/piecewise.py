@@ -1,29 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Ascend (NPU) piecewise prefill graph runtime.
+"""Ascend piecewise graphs with eager boundaries and reusable bridge storage.
 
-Device-generic port of ``lmdeploy/pytorch/backends/cuda/graph_runner/piecewise.py``
-(``PiecewiseGraphPlan`` / ``_CaptureBuilder`` / bridge pool) onto the NPU graph
-API. The CUDA-specific ``trace_piecewise_cuda_graph`` entry is intentionally
-NOT imported anywhere; the ascend runtime mirrors its behaviour with
-``trace_piecewise_npu_graph``.
-
-NPU-specific facts this port relies on (Phase-0 gate evidence,
-``runs/piecewise_prefill_design/PHASE0_GATE_RESULT.md``):
-
-- Default-stream capture is rejected by torch_npu; capture must run on a
-  dedicated side stream, with ``torch.npu.synchronize()`` before every
-  capture (24+20+5 fresh processes, 0 dumps).
-- ``torch.npu.NPUGraph`` capture is driven through the
-  ``torch.npu.graph(g, auto_dispatch_capture=True, pool=..., stream=...)``
-  context manager (capture_begin/capture_end are exposed through it).
-- Weak NPU views must use the torch_npu storage/tensor reconstruction APIs
-  (``torch_npu._C._construct_storage_from_data_pointer`` +
-  ``_construct_NPU_Tensor_From_Storage_And_Metadata``), not generic
-  ``torch._C._construct_storage_from_data_pointer`` + ``Tensor.set_``: the
-  generic storage is not an ``NPUStorageImpl`` and the NPU ``set_`` kernel
-  reads past it (intermittent segfaults during plan build / engine warmup).
-- Replay host cost is ~14-25 us per segment (gate: >0.5 ms per forward fails
-  the Phase-1 kill line).
+Capture uses a dedicated side stream. Views into captured tensors are reconstructed with
+the native storage API so their NPU layout survives replay.
 """
 from __future__ import annotations
 

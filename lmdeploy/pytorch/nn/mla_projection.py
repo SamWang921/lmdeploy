@@ -15,6 +15,9 @@ class MLAProjection:
                  weights: MLAProjectionWeights) -> tuple[Tensor, Tensor, Tensor]:
         return self.impl.forward(query, key, positions, inv_freq, factor, weights)
 
+    def supports_dynamic_decode(self, config) -> bool:
+        return self.impl.supports_dynamic_decode(config)
+
     def supports_compact(self, dtype, config) -> bool:
         return self.impl.supports_compact(dtype, config)
 
@@ -29,8 +32,3 @@ class MLAProjection:
 
     def project_output(self, hidden, weight, *, decoding=False):
         return self.impl.project_output(hidden, weight, decoding=decoding)
-
-    def prepare_weights(self, weights):
-        prepare = getattr(self.impl, 'prepare_weights', None)
-        if callable(prepare):
-            prepare(weights)

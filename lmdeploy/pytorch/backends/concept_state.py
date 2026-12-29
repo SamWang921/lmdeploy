@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+import torch
 from torch import Tensor
 from torch.nn import functional as F
 
@@ -63,6 +64,10 @@ class ConceptStateImpl(ABC):
         """Project completed concept rows and add the head bias before BF16
         rounding."""
         return F.linear(hidden, weight, bias)
+
+    def compose_codebooks(self, logits: Tensor, codebooks: Tensor) -> Tensor:
+        logits = logits.reshape(1, len(logits), codebooks.shape[0], codebooks.shape[1])
+        return torch.einsum('bshn,hnd->bshd', logits, codebooks).flatten(-2).squeeze(0)
 
     @abstractmethod
     def pool(self, hidden: Tensor, sources: tuple[Tensor, ...], state: ConceptState,

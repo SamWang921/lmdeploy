@@ -1,9 +1,9 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""GDN edge-case regressions: skew guard, cache refresh hooks, frontend conv."""
+"""GDN edge-case regressions: skew guard, cache refresh and state isolation."""
 import torch
 
-from lmdeploy.pytorch.backends.default.gated_delta_chunk import (
-    DefaultGatedDeltaChunkImpl,
+from lmdeploy.pytorch.backends.ascend.gated_delta_chunk import (
+    AscendGatedDeltaChunkImpl,
     _fla_npu_supported,
 )
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
@@ -15,13 +15,10 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
 
 
 def test_gdn_prefill_skew_batch_guard():
-    impl = DefaultGatedDeltaChunkImpl.__new__(DefaultGatedDeltaChunkImpl)
+    impl = AscendGatedDeltaChunkImpl.__new__(AscendGatedDeltaChunkImpl)
     # [4033, 1, ...] style skew: padding 4033 to 4032+64 inflates >2x
-    # relative to the per-request chunked path (each request rounded to BT=64).
+    # relative to per-request BT=64 rounding.
     assert impl._prefill_batch_skewed([4033, 2, 2, 2])
-    # Normal mixed chunked-prefill groups: raw token sum is much smaller than
-    # R * Tp, but each request's BT=64-rounded sum makes the ratio <=2x, so
-    # these must stay on the batched path (otherwise numerics regress).
     assert not impl._prefill_batch_skewed([64, 64, 64])
     assert not impl._prefill_batch_skewed([64, 16, 8])
     assert not impl._prefill_batch_skewed([32, 32, 8])
@@ -41,7 +38,7 @@ def test_gdn_fla_npu_geometry_and_dtype_guard():
 
 def test_gdn_derived_cache_refresh_in_place_under_inference_mode():
     spec = GatedDeltaChunkBuildSpec(2, 4, 4, 4, 4, 1e-6)
-    impl = DefaultGatedDeltaChunkImpl(spec)
+    impl = AscendGatedDeltaChunkImpl(spec)
     channels = 2 * 2 * 4 + 4 * 4
     conv = torch.randn(channels, 4, dtype=torch.bfloat16)
     dt = torch.randn(4, dtype=torch.bfloat16)
@@ -56,23 +53,15 @@ def test_gdn_derived_cache_refresh_in_place_under_inference_mode():
 
     with torch.inference_mode():
         impl.prepare_weights(weights())
-        conv_ptr = impl._f32_weights_cache[1].data_ptr()
+        conv_ptr = impl._f32_weights_cache[0].data_ptr()
         gain_ptr = impl._out_norm_gain_f32.data_ptr()
         conv.data.copy_(torch.ones_like(conv))
         output_norm.data.copy_(torch.ones_like(output_norm))
         impl.prepare_weights(weights())
-        assert impl._f32_weights_cache[1].data_ptr() == conv_ptr
+        assert impl._f32_weights_cache[0].data_ptr() == conv_ptr
         assert impl._out_norm_gain_f32.data_ptr() == gain_ptr
-        assert torch.allclose(impl._f32_weights_cache[1], torch.ones(channels, 4))
+        assert torch.allclose(impl._f32_weights_cache[0], torch.ones(channels, 4))
         assert torch.allclose(impl._out_norm_gain_f32, torch.full((4, ), 2.0))
-
-
-def test_gdn_decode_frontend_uses_pairwise_conv_order():
-    from pathlib import Path
-    path = Path('lmdeploy/pytorch/kernels/ascend/triton_ops/gdn_decode_frontend.py')
-    src = path.read_text(encoding='utf-8')
-    # pairwise conv accumulation: (tap0 + tap1) + (tap2 + tap3)
-    assert '(qh0 * wq0 + qh1 * wq1) + (qh2 * wq2 + rq * wq3)' in src
 
 
 def _gdn_step_reference(query, key, value, beta, g, s0, query_scale):
@@ -99,7 +88,7 @@ def test_gdn_fp32_state_bf16_conv_long_recurrence_and_request_isolation():
     beta = torch.rand((R, T, H), generator=gen) * 0.8 + 0.1
     g = -torch.rand((R, T, H), generator=gen) * 0.05
     s0 = torch.randn((R, H, V, K), generator=gen) * 0.1
-    impl = DefaultGatedDeltaChunkImpl.__new__(DefaultGatedDeltaChunkImpl)
+    impl = AscendGatedDeltaChunkImpl.__new__(AscendGatedDeltaChunkImpl)
     scale = K ** -0.5
 
     out, final = impl._chunked_recurrent_b(q, k, v, beta, g, s0.clone(), scale, torch.float32)
@@ -130,7 +119,7 @@ def test_gdn_fp32_state_bf16_conv_long_recurrence_and_request_isolation():
 def test_gdn_forward_accepts_fp32_recurrent_and_bf16_conv_state():
     gen = torch.Generator().manual_seed(7)
     spec = GatedDeltaChunkBuildSpec(1, 2, 4, 4, 4, 1e-6)
-    impl = DefaultGatedDeltaChunkImpl(spec)
+    impl = AscendGatedDeltaChunkImpl(spec)
     hidden = 8
     channels = 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim
     projection = torch.randn((sum(impl.split_sizes), hidden), generator=gen).bfloat16() * 0.1

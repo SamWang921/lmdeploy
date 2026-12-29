@@ -1,26 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Fused Triton kernels for NCP ConceptState pool/align/carry/latest updates.
-
-Replaces the per-call chains of small aclnn kernels in
-``backends/default/concept_state.py``:
-
-- ``_pool_source`` (index_select + gather + where + sum*0.25, ~7 kernels)
-  -> one ``pool_source_kernel`` (fp32 accumulate, sequential i=0..3 order,
-  *0.25, bf16 store: bit-exact vs the eager chain).
-- ``_update_carry`` (per tail: gather fresh + gather old + 2x where + index
-  put, ~6 kernels x 4 tails) -> one ``update_carry_kernel`` (in-place, slot-0
-  protected, sync-free).
-- ``_align_source`` (index_select + gather + where) -> ``align_source_kernel``.
-- ``_update_latest`` (gather + where + index put) -> ``update_latest_kernel``.
-
-The carry/latest operands are non-contiguous ``select()`` views of the state
-banks (e.g. ``encoder_bank_pool[slots, carry, S, D].select(2, i)``), so the
-kernels take explicit slot/tail strides instead of forcing a copy.
-
-All kernels are pure elementwise/gather scatter over device tensors with no
-host-side data-dependent control flow, so they are ACLGraph/NPUGraph capture
-safe (grid depends only on tensor shapes).
-"""
+"""NCP concept pooling and causal alignment over strided state bank views."""
 import torch
 import triton
 import triton.language as tl
@@ -95,7 +74,6 @@ def update_carry_kernel(
     pid_r = tl.program_id(1)
     d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < width
-    pid_r64 = pid_r.to(tl.int64)
     slot = tl.load(carry_slots_ptr + pid_r).to(tl.int64)
     if slot != 0:
         for t in tl.static_range(CARRY_T):
@@ -162,7 +140,6 @@ def update_latest_kernel(
     pid_r = tl.program_id(1)
     d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     dmask = d < width
-    pid_r64 = pid_r.to(tl.int64)
     slot = tl.load(slots_ptr + pid_r).to(tl.int64)
     if slot != 0:
         row = tl.load(last_rows_ptr + pid_r)
@@ -181,24 +158,16 @@ def _check_index_dtype(t: torch.Tensor):
     return t if t.dtype in (torch.int32, torch.int64) else t.long()
 
 
-def _stride_row(t: torch.Tensor) -> int:
-    """Row stride of a [rows, D]-view (D must be the last dim, unit stride)."""
-    return t.stride(0) if t.dim() == 2 else 0
-
-
 def fused_pool_source(values: torch.Tensor, carry: torch.Tensor, rows: torch.Tensor,
                       slots: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
     count = rows.shape[0]
     width = values.shape[-1]
-    # `rows` is pool_rows [C, 4] (one fresh row per encoder source, stride
-    # rows.shape[1]); `carry` is the [N, 3, D] pool tail bank — its shape[1]
-    # is the number of carry tails, NOT the number of pooled rows. Indexing
-    # rows with carry.shape[1] corrupts every group past row 0 (real-model
-    # golden root cause found 2026-12-21: worker UT used a 4-tail carry so
-    # the mismatch was invisible there).
-    carry_t = rows.shape[1] if rows.dim() == 2 else carry.shape[1]
+    # Pool groups have four rows, whereas the carry bank holds only three tails.
+    carry_t = rows.shape[1]
     if out is None:
         out = values.new_empty((count, width))
+    if not count:
+        return out
     block_d = 1024 if width >= 1024 else triton.next_power_of_2(max(width, 1))
     rows = _check_index_dtype(rows)
     slots = _check_index_dtype(slots)
@@ -252,10 +221,14 @@ def fused_align_source(values: torch.Tensor, latest: torch.Tensor, choices: torc
     width = values.shape[-1]
     if out is None:
         out = values.new_empty((count, width))
+    if not count:
+        return out
     block_d = 1024 if width >= 1024 else triton.next_power_of_2(max(width, 1))
     choices = _check_index_dtype(choices)
+    # No new concept means every choice names a latest slot. Supply a valid
+    # pointer even when the empty input has no storage.
     align_source_kernel[_grid(width, count, block_d)](
-        values,
+        values if values.shape[0] else latest,
         latest,
         choices,
         out,

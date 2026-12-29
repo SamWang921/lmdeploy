@@ -8,6 +8,7 @@ import pytest
 import torch
 from test_ncp import make_config, make_model
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.config import CacheConfig, SchedulerConfig
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
@@ -324,13 +325,12 @@ def test_capacity_denial_does_not_allocate_partial_request_state():
 
 
 def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
-    from lmdeploy.pytorch import envs as _envs
 
     config = AutoModelConfigBuilder.build(make_config(linear_key_head_dim=3, linear_value_head_dim=5))
     specs = {spec.name: spec for spec in config.state_cache_specs}
     assert specs['gdn_recurrent'].shape == (4, 5, 3)
     assert specs['gdn_conv'].shape == (32, 3)
-    expected_dtype = torch.float32 if _envs.ncp_fp32_gdn_state else torch.bfloat16
+    expected_dtype = torch.float32 if envs.fp32_gdn_state else torch.bfloat16
     assert specs['gdn_recurrent'].dtype == expected_dtype
     assert specs['gdn_recurrent'].layer_ids == specs['gdn_conv'].layer_ids
     assert {name for name in specs if name.startswith('gdn_')} == {'gdn_conv', 'gdn_recurrent'}
@@ -340,7 +340,6 @@ def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
 def test_recurrent_state_defaults(monkeypatch, override, ncp, qwen):
     from runpy import run_path
 
-    from lmdeploy.pytorch import envs
 
     key = 'LMDEPLOY_FP32_MAMBA_SSM_DTYPE'
     if override is None:
@@ -349,20 +348,19 @@ def test_recurrent_state_defaults(monkeypatch, override, ncp, qwen):
         monkeypatch.setenv(key, override)
     # Evaluate the import-time defaults without changing a running engine's settings.
     settings = run_path(envs.__file__)
-    assert settings['ncp_fp32_gdn_state'] is ncp
+    assert settings['fp32_gdn_state'] is ncp
     assert settings['fp32_mamba_ssm_dtype'] is qwen
 
 
 def test_recurrent_state_dtype_follows_fp32_mamba_ssm_env(monkeypatch):
-    from lmdeploy.pytorch import envs as _envs
 
     hf_config = make_config(linear_key_head_dim=16, linear_value_head_dim=32)
-    monkeypatch.setattr(_envs, 'ncp_fp32_gdn_state', False)
+    monkeypatch.setattr(envs, 'fp32_gdn_state', False)
     bf16_cfg = AutoModelConfigBuilder.build(hf_config)
     bf16_specs = {spec.name: spec for spec in bf16_cfg.state_cache_specs}
     bf16_bytes = StateCacheEngine.get_state_slot_nbytes(bf16_cfg.states_shapes, bf16_cfg.state_cache_specs)
 
-    monkeypatch.setattr(_envs, 'ncp_fp32_gdn_state', True)
+    monkeypatch.setattr(envs, 'fp32_gdn_state', True)
     fp32_cfg = AutoModelConfigBuilder.build(hf_config)
     fp32_specs = {spec.name: spec for spec in fp32_cfg.state_cache_specs}
     fp32_bytes = StateCacheEngine.get_state_slot_nbytes(fp32_cfg.states_shapes, fp32_cfg.state_cache_specs)

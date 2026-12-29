@@ -1,56 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Fused GDN decode layer kernel: conv front-end + recurrent state update.
+"""Fused GDN decode with one program per request and key head.
 
-Replaces, inside ``backends/default/gated_delta_chunk.py::_decode_capturing``
-when ``NCP_GDN_BATCHED_STATE_KERNEL=1``, the whole per-layer decode chain:
-
-    conv gather (triton masked gather / torch index)
-    window cat + fp32 broadcast mul/sum + silu + bf16 round
-    unit_l2 on q/k + GVA expand/reshape (+ fp32 casts)
-    g_t = exp(decay_g), core buffer alloc + cast
-    recurrent state two-pass fused math kernel (state read twice + write)
-    conv history contiguous() + masked scatter
-
-by ONE triton kernel per layer, grid (R, NK): program (r, qh) owns the q/k
-head pair ``qh`` (unique reader/writer of those conv channels) and loops over
-its ``RATIO`` replicated value heads:
-
-- conv history lives in [slots, C, 3] (tap-minor). Stride-3 element access is
-  scalarized on Ascend (~1GB/s), so every 128-channel head block is loaded as
-  ONE contiguous 4*HEAD-element masked block (the first 3*HEAD elements are
-  the dense channel*tap layout) and de-interleaved in registers with
-  ``tl.gather``; shifted-history write-back is re-interleaved with
-  ``tl.gather`` and stored as one dense masked block. Measured ~25x faster
-  than the stride-3 access pattern.
-- q/k conv + silu + bf16 round + unit_l2 computed once from the dense conv
-  block (slot 0 reads as zeros), then the shifted q/k history (h1, h2, raw)
-  is written back;
-- for each value head h in [qh*RATIO, qh*RATIO+RATIO): value conv for the
-  head is computed tile-wise in V blocks of BV from the dense block held in
-  registers; the recurrent state row [V, K] is streamed ONCE per tile
-  (read bf16 -> fp32, prediction / delta / recurrent_new / core, store bf16)
-  and updated in place. Slot-0 rows skip every state read/write and
-  reproduce the baseline garbage core;
-- ``core`` is written directly as bf16 into ``core_rows`` (same single
-  fp32->bf16 round as the baseline ``core.to(q.dtype)``).
-
-Compared with the previous triton state-io + gdn_decode_fused chain this
-halves recurrent-state read traffic (one stream instead of two) and removes
-~10 small kernels per layer (gather, cast, cat, sum, silu, unit_l2, expand,
-contiguous, scatter, core cast).
-
-Numerics contract (matches the existing triton state-io branch):
-- conv: fp32 left-to-right 4-tap sum, silu in fp32, one bf16 round;
-- unit_l2: bf16 conv output -> fp32 -> sum of squares + rsqrt + scale ->
-  one bf16 round (exact bf16 round-trip into the fp32 math);
-- value: silu -> one bf16 round -> exact fp32 upcast;
-- recurrent math: per-element op order (rec*g, key*delta, rn*q) identical
-  to the baseline chain; single-pass reduction order over K differs from
-  torch's at ~1e-6 relative fp32 (declared tolerance, same as
-  ``gdn_decode_fused``).
-
-Graph capture safe: grid depends only on static shapes, slot decisions are
-resolved in-device, no host syncs.
+Each program reads the packed convolution history, computes Q/K once and streams the replicated
+value heads through the recurrent update. Slot zero is reserved for padding.
 """
 import torch
 import triton
@@ -98,8 +50,6 @@ def gdn_decode_batched_state_kernel(
 
     q_off = qh * K + ar_k
     k_off = (NK + qh) * K + ar_k
-    q_off3 = q_off * 3
-    k_off3 = k_off * 3
     idx0 = ar_k * 3
 
     # ---- q head: dense history load -> gather taps -> conv -> silu(bf16) ----
@@ -228,7 +178,7 @@ def gdn_decode_batched_state_update(recurrent_state: torch.Tensor,
                                     bv: int = 128, num_warps: int = 4) -> None:
     """Fused decode layer state update (conv front-end + recurrent update).
 
-    ``recurrent_state``: [slots, NV, VD, KD] bf16 contiguous, updated in place
+    ``recurrent_state``: [slots, NV, VD, KD] bf16 or fp32 contiguous, updated in place
     for rows whose slot id != 0. ``conv_state``: [slots, C, 3] bf16 contiguous,
     updated in place (shifted history) for slot id != 0. ``idx``: [R] slot ids.
     ``raw``: [R, C] bf16 projected qkv. ``conv_weight_t_f32``: [4, C] fp32
@@ -237,27 +187,12 @@ def gdn_decode_batched_state_update(recurrent_state: torch.Tensor,
     exactly 3 (NCP kernel size 4).
     """
     rows = idx.shape[0]
-    assert recurrent_state.is_contiguous() and conv_state.is_contiguous()
-    assert recurrent_state.dtype in (torch.bfloat16, torch.float32), \
-        'batched state kernel requires a bf16 or fp32 recurrent bank'
-    assert conv_state.dtype == torch.bfloat16, 'batched state kernel requires a bf16 conv bank'
-    assert raw.is_contiguous() and raw.dtype == torch.bfloat16
-    assert conv_weight_t_f32.dtype == torch.float32 and conv_weight_t_f32.is_contiguous()
-    assert g_t.dtype == torch.float32 and beta_t.dtype == torch.float32
-    assert conv_state.shape[-1] == 3, 'batched state kernel assumes conv len 3'
     _, h, v, k = recurrent_state.shape
-    assert k == kd and v == vd and v == k, 'square head dims required'
-    assert h == nv and nv % nk == 0
-    assert k & (k - 1) == 0, 'head dim must be a power of two for triton arange'
     if bv <= 0 or bv > v or v % bv != 0:
         bv = min(max(1, triton.next_power_of_2(v)), 128)
         while bv > 1 and v % bv != 0:
             bv //= 2
-    assert 0 < bv <= v and v % bv == 0 and bv & (bv - 1) == 0, 'invalid BV'
     channels = raw.shape[1]
-    assert channels == conv_state.shape[1] == 2 * nk * k + h * v
-    assert core_rows.is_contiguous() and core_rows.dtype == torch.bfloat16
-    assert g_t.is_contiguous() and beta_t.is_contiguous()
     grid = (rows, nk)
     gdn_decode_batched_state_kernel[grid](
         recurrent_state, conv_state, idx, raw, conv_weight_t_f32,

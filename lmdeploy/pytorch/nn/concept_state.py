@@ -21,6 +21,9 @@ class ConceptStateOperator:
     def project_heads(self, hidden: Tensor, weight: Tensor, bias: Tensor) -> Tensor:
         return self.impl.project_heads(hidden, weight, bias)
 
+    def compose_codebooks(self, logits: Tensor, codebooks: Tensor) -> Tensor:
+        return self.impl.compose_codebooks(logits, codebooks)
+
     def pool(self, hidden: Tensor, sources: tuple[Tensor, ...], state: ConceptState,
              metadata: ConceptStateMetadata) -> tuple[Tensor, tuple[Tensor, ...]]:
         return self.impl.pool(hidden, sources, state, metadata)

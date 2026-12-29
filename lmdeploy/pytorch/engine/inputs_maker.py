@@ -145,7 +145,6 @@ class InputsMakerConfig:
     use_mrope: bool = False
     prefill_interval: int = 16
     decode_phase_scheduling: str = 'off'
-    device_type: str = 'cuda'
     enable_replayssm: bool = False
 
     @staticmethod
@@ -174,16 +173,8 @@ class InputsMakerConfig:
             prefill_checkpoint_policy=getattr(cache_config, 'prefill_checkpoint_policy', None),
             shared_prefill_chunk_size=(chunk_policy.shared_rows if chunk_policy is not None
                                        and cache_config.max_prefill_token_num > chunk_policy.shared_rows else None),
-            decode_phase_scheduling=(
-                # Backend-aware default: CUDA keeps validated 'align';
-                # PytorchEngineConfig() resolves Ascend default to 'off' unless
-                # the caller explicitly passed 'align'.  Only models with the
-                # four-token concept clock use this setting.
-                getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
-                if getattr(model_config, 'decode_phase_period', 0) == 4
-                and getattr(engine.engine_config, 'decode_phase_scheduling', 'off') in ('off', 'admission', 'align')
-                else 'off'),
-            device_type=str(getattr(engine.engine_config, 'device_type', 'cuda')),
+            decode_phase_scheduling=(getattr(engine.engine_config, 'decode_phase_scheduling', 'off')
+                                     if getattr(model_config, 'decode_phase_period', 0) == 4 else 'off'),
             requires_sequence_info=getattr(model_config, 'requires_sequence_info', False),
             enable_mixed_prefill=(getattr(model_config, 'supports_mixed_prefill', False)
                                   and cache_config.role == EngineRole.Hybrid
@@ -925,16 +916,6 @@ class InputsMakerAsync:
                 and config.role == EngineRole.Hybrid and compact_state_manager is None):
             from lmdeploy.pytorch.paging.decode_phase import DecodePhasePolicy
             self.decode_phase_policy = DecodePhasePolicy(align=config.decode_phase_scheduling == 'align')
-        if self.effective_decode_phase_scheduling == 'align' and str(
-                getattr(config, 'device_type', 'cuda')) in ('ascend', 'npu'):
-            logger.warning(
-                'decode_phase_scheduling=align is ENABLED on Ascend (explicit opt-in, not the default): '
-                'the align-ON era measured MATH500 185/500 vs 208/500 OFF (-23 questions, -4.6pp) '
-                'and 177/500 vs 215/500 OFF (-38 questions, -7.6pp; arbitration cost band '
-                '-4.4..-6.0pp); b16 graph decode median '
-                'moves 43.5 -> 29.7 ms/step. Do not compare cross-era bench/eval JSON without '
-                'checking effective_decode_phase_scheduling. '
-                'See harness/reports/precision_note_p0_align_default_off_20261225.md.')
         self._init_runtime_state()
 
     @property

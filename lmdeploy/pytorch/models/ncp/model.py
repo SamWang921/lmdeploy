@@ -357,7 +357,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
         """Project selected hidden rows without modifying recurrent state."""
         if not self._weights_ready:
             raise RuntimeError('NCP requires a complete weight load before computing logits.')
-        if not hidden_states.is_cuda:
+        if hidden_states.device.type == 'cpu':
             return self.lm_head(hidden_states)
 
         # Keep BF16 operands but avoid rounding close vocabulary scores before ranking or normalization.

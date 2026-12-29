@@ -1,47 +1,32 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Ascend NCP stage-local piecewise prefill plans (Phase-1 minimal form).
-
-Mirrors ``.prefill_graph`` (CUDA) minus ``ColdGatedDeltaGraphs``: on ascend
-the Hopper-gated cold GDN graphs are unavailable, so every GDN attention core
-keeps its whole-``_forward`` eager boundary as well (Attempt+ form). Phase-1
-validates the NPU runtime lifecycle (capture -> replay -> bit identity), not
-host-cost benefits; Phase-2 splits the MLA projection and brings GDN in-graph
-with a static metadata binder.
-
-Fail-soft contract: no plan / bucket mismatch / capture failure -> the plain
-eager stack path. A capture failure poisons only its bucket (plans reset);
-poisoning can only happen while ``is_preparing_prefill()`` is true, so
-serving never re-captures and never double-advances state.
-
-Phase-2 contract freeze (2026-12-25, piecewise_p2_contract_and_sg_refresh):
-warmup is two-phase (structure warmup unchanged below + explicit
-``_prefire_real_kernels`` so lazy-built weights exist before capture), the
-six-category fail-soft counters are wired into ``__call__``, and
-``reset_for_weight_reload`` defines the reset/weight-reload order. The
-D1 GDN-in-graph and D2 MLA-split paths stay behind ``NCP_PREFILL_GDN_GRAPH``
-/ ``NCP_PREFILL_MLA_SPLIT`` (both default OFF) and fill the
-``real_kernel_warmup`` hook with dummy metadata + cloned state.
-"""
+"""Ascend piecewise prefill with eager boundaries for stateful GDN and MLA operations."""
 from dataclasses import replace
 
 from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import (
     PiecewiseGraphBuild,
     PiecewiseGraphManager,
+    _is_oom_error,
     count_failsoft,
     graph_buckets,
-    gdn_graph_enabled,
-    mla_split_enabled,
     piecewise_graph_execution,
     trace_piecewise_npu_graph,
 )
-from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import _is_oom_error
 from lmdeploy.pytorch.backends.graph_runner import is_preparing_prefill
 from lmdeploy.utils import get_logger
 
+from .graph_shapes import prefill_capture_sizes
+
 logger = get_logger('lmdeploy')
 
-# Phase-1 default: one bucket at 1024 text rows (the b1 engine prefill).
-DEFAULT_GRAPH_BUCKETS = (1024, )
+
+def _stage_buckets(stage, max_tokens):
+    # Overrides and warmup sizes are in text tokens. The predictor budget is already in concept rows.
+    divisor = 4 if stage == 'predictor' else 1
+    text_limit = max_tokens * divisor
+    sizes = graph_buckets()
+    if not sizes:
+        sizes = [n for n in prefill_capture_sizes(text_limit) if 64 <= n <= 4096 and n & (n - 1) == 0]
+    return sorted({n // divisor for n in sizes if divisor <= n <= text_limit} or {max_tokens})
 
 
 class AscendNCPStageGraph:
@@ -53,8 +38,7 @@ class AscendNCPStageGraph:
         self.stack = stack
         self.routes = routes
         self.max_tokens = max_tokens
-        buckets = graph_buckets() or list(DEFAULT_GRAPH_BUCKETS)
-        self.buckets = sorted({size for size in buckets if size <= max_tokens} or {max_tokens})
+        self.buckets = _stage_buckets(stack.stage, max_tokens)
         self.manager = PiecewiseGraphManager(self)
         self._dead_descriptors: set[tuple[int, bool]] = set()
 
@@ -187,70 +171,13 @@ class AscendNCPStageGraph:
         return padded
 
     def warmup(self, bucket, args):
-        """Two-phase warmup before capture (Phase-2 contract).
-
-        Phase A - structure warmup: run the padded forward with an all-None
-        frame, exactly as before. This exercises the graphable segment shapes
-        (norms/MLP/rope kernels) without advancing request caches; live eager
-        boundaries advance state exactly once, when the graph builder
-        materializes the first result.
-
-        Phase B - real-kernel pre-fire: materialize lazily-built weights so
-        capture never records a lazy construction (a tensor allocated inside
-        capture is owned by the graph and goes stale). Today that is only the
-        MLA ``content_key_projection`` (``prepare_key_projection``); D1's
-        GDN-in-graph path adds its dummy-metadata + cloned-state pass by
-        overriding ``real_kernel_warmup``.
-        """
+        """Warm the padded shape without advancing live caches, then materialize derived weights."""
         self._forward(args, self._inputs(bucket, args), dict.fromkeys(args['frame']))
-        self._prefire_real_kernels()
-        self.real_kernel_warmup(bucket, args)
-
-    def _prefire_real_kernels(self):
-        """Materialize lazily-built derived weights on the enabled layers."""
         for layer in self.stack.layers:
             attention = getattr(layer, 'attention', None)
             prefire = getattr(attention, 'prepare_key_projection', None)
             if callable(prefire):
                 prefire()
-
-    def real_kernel_warmup(self, bucket, args):
-        """Real-kernel warmup hook (no-op in the frozen Phase-2 base form).
-
-        The structure warmup above intentionally does NOT exercise GDN/MLA
-        real kernels: their eager boundaries advance request state, and the
-        graph must be captured against state addresses that already exist.
-        When D1 (``NCP_PREFILL_GDN_GRAPH``) moves GDN chunks into the captured
-        segments, this hook must run one GDN chunk pass with dummy metadata
-        and a cloned workspace state so ChunkGatedDeltaRuleFwd kernels are
-        warmed and their workspace addresses pinned before capture. Left as a
-        no-op here so the base contract keeps today's bit-identical behavior.
-        """
-        if gdn_graph_enabled() or mla_split_enabled():
-            logger.debug('NCP piecewise real_kernel_warmup: D1/D2 path owns this hook '
-                         f'(stage={self.stack.stage}, bucket={bucket}); base form is a no-op')
-
-    def reset_for_weight_reload(self):
-        """Release graph resources BEFORE new weights are applied (Phase-2
-        reset/weight-reload order, frozen).
-
-        Order matters: captured plans hold addresses of derived weights
-        (MLA ``content_key_weight``, norm gains, GDN conv weights). Apply in
-        this order:
-          1. ``stage_graph.reset_for_weight_reload()`` for every stage --
-             discards plans (``manager.reset()`` releases bridges, side
-             streams and half-captured graph resources, including resources
-             of a capture that failed mid-build) and clears the dead-bucket
-             poison set so fresh weights may re-capture;
-          2. reload / ``update_weights`` -- refreshes derived buffers in
-             place at preserved addresses where the model supports it;
-          3. re-prepare plans on the next prefill (capture runs under
-             ``is_preparing_prefill()`` as usual).
-        Releasing plans before the reload is what makes stale-address replay
-        impossible; the runner wires this call (stage graphs live on the
-        runner, not the model).
-        """
-        self.reset()
 
     def build(self, bucket, args, bridges, stream):
         """Trace the padded stage with live cache operations at graph

@@ -14,11 +14,9 @@
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-import os
 import torch
 from torch.profiler import record_function
 
-from lmdeploy.pytorch import envs as _envs
 from lmdeploy.pytorch.engine.logits_process import SamplingInputs, SamplingInputsDelta
 from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
@@ -34,13 +32,8 @@ def step_sampling_delta(sampling_delta: SamplingInputsDelta,
     """Advance sampling delta for one decode step."""
     sampling_delta.num_ignore_eos = sampling_delta.num_ignore_eos - 1
     if sampling_delta.random_offsets is not None:
-        if _BUNDLED_TAIL:
-            # Out-of-place: reindex_sampling_delta may share this tensor with
-            # held rows / engine state when the identity fast-path is active;
-            # in-place += would corrupt the shared alias.
-            sampling_delta.random_offsets = sampling_delta.random_offsets + random_offset_step
-        else:
-            sampling_delta.random_offsets += random_offset_step
+        # Identity reindex may share offsets with held rows. Keep the update out of place.
+        sampling_delta.random_offsets = sampling_delta.random_offsets + random_offset_step
     all_ids = sampling_delta.all_ids
     if all_ids is not None:
         sampling_delta.all_ids = torch.cat([all_ids, next_token_ids[:, None]], 1)
@@ -108,11 +101,6 @@ def _select_sampling_delta_rows(
     )
 
 
-# b32_bundled_tail_cleanup_20261226: AR identity fast-paths (shared helper
-# below; consumers never mutate the shared tensors in place).
-_BUNDLED_TAIL = _envs.ncp_bundled_tail
-
-
 def identity_reindex(delta: ModelInputsDelta, batch_size: int | None = None) -> bool:
     """True when delta.indices is the identity permutation of the full batch.
 
@@ -139,7 +127,7 @@ def reindex_sampling_delta(
 ) -> SamplingInputsDelta:
     """Reindex sampling delta by delta.indices."""
     batch_size = sampling_delta.num_ignore_eos.numel() if sampling_delta.num_ignore_eos is not None else None
-    if _BUNDLED_TAIL and identity_reindex(delta, batch_size):
+    if identity_reindex(delta, batch_size):
         # Identity reindex: skip the aten::index ops (the 2-D all_ids index
         # alone lowers to 2x Index kernels); consumers never mutate in place
         # (same sharing contract as ARStoppingCriteria.clone()).

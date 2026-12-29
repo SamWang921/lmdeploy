@@ -8,8 +8,10 @@ import torch
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
+from lmdeploy.pytorch.kernels.default.ncp_decode_clock import fill_ncp_decode_clock
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
+from .graph_shapes import packed_prefill_limit, packed_prefill_samples, prefill_capture_sizes
 from .metadata import NCPRowLayout, build_concept_metadata
 
 
@@ -157,8 +159,6 @@ class NCPDecodeGraphInputs:
         return cls(step, inputs['block_offsets'].new_empty((capacity, 4), dtype=torch.long), tuple(schedulers))
 
     def fill(self, inputs):
-        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import fill_ncp_decode_clock
-
         metadata = inputs['ncp_metadata']
         pages = inputs['block_offsets']
         block_size = inputs['kernel_block_size']
@@ -205,12 +205,12 @@ class NCPGraphMixin(CudaGraphMixin):
         """Yield prefill lengths and paired text and concept decode warmup
         samples."""
         if prefill_cap:
-            from .prefill_graph import packed_prefill_samples, prefill_capture_sizes
-
             prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
             for rows in prefill_capture_sizes(prefill_cap):
                 yield (0,), (rows,), False
-            for lengths in packed_prefill_samples(max_batch, prefill_cap):
+            hopper = (get_backend().get_name() == 'cuda' and torch.cuda.is_available()
+                      and torch.cuda.get_device_capability() == (9, 0))
+            for lengths in packed_prefill_samples(max_batch, prefill_cap, is_hopper=hopper):
                 yield (0,) * len(lengths), lengths, False
         if decode_sizes is None:
             decode_sizes = self.get_default_decode_capture_sizes(max_batch)
@@ -219,7 +219,7 @@ class NCPGraphMixin(CudaGraphMixin):
     def create_prefill_stage_graphs(self, max_tokens):
         """Create one prefill graph manager per stack using its own row
         budget."""
-        from .prefill_graph import NCPStageGraph, packed_prefill_limit
+        from .prefill_graph import NCPStageGraph
 
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
         # Stages run sequentially against one workspace. Cold GDN captures
@@ -232,26 +232,12 @@ class NCPGraphMixin(CudaGraphMixin):
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
     def create_prefill_stage_graphs_ascend(self, max_tokens):
-        """Ascend piecewise prefill stage graphs (NCP_PREFILL_PIECEWISE=1).
-
-        Mirrors the CUDA factory without the CUDA-only cold-GDN pool;
-        ``NCP_PREFILL_STAGES`` selects which stacks get plans: all (default
-        since gate_stagesall_20261226) or encoder.
-        """
-        if get_backend().get_name() != 'ascend':
-            return None
-        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import piecewise_enabled, piecewise_stages
-        if not piecewise_enabled():
-            return None
+        """Build one Ascend piecewise prefill plan per stage."""
         from .prefill_graph_ascend import AscendNCPStageGraph
 
-        stages = piecewise_stages()
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
-        # NCPModel.forward unpacks exactly (encoder, predictor, decoder);
-        # non-enabled stages keep their raw stacks (plain eager path).
         return tuple(AscendNCPStageGraph(stack, self.model.mudd.routes[stack.stage],
                                          max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
-                     if stages == 'all' or stack.stage == stages else stack
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
     # Whole-model decode buffers/hooks (make_buffers_cudagraph /

@@ -1,13 +1,14 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Ascend piecewise prefill fail-soft / descriptor / padding regressions."""
 import contextlib
-import copy
-
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from lmdeploy.pytorch import envs as _envs
+from lmdeploy.pytorch.backends.ascend.graph_runner import AscendGraphRunner
 from lmdeploy.pytorch.models.ncp import prefill_graph_ascend as pg
 
 
@@ -120,3 +121,18 @@ def test_piecewise_bind_zeroes_padding_rows():
     assert result == 'ok'
     assert torch.equal(seen['dst'][:3], src)
     assert torch.equal(seen['dst'][3:], torch.zeros(5, 4))
+
+
+def test_stage_buckets_and_text_warmup(monkeypatch):
+    monkeypatch.setattr(_envs, 'ncp_prefill_graph_buckets', None)
+    text = [64, 128, 256, 512, 1024, 2048, 4096]
+    stage = pg.AscendNCPStageGraph(_FakeStack(), None, 8192)
+    assert stage.get_capture_token_sizes() == text
+    assert stage._bucket(257) == 512
+    assert stage._bucket(4097) is None
+    assert pg._stage_buckets('encoder', 1024) == text[:5]
+    assert pg._stage_buckets('predictor', 1024) == [n // 4 for n in text]
+    assert AscendGraphRunner.get_prefill_warmup_token_sizes(SimpleNamespace(_stage_graphs=[stage])) == text
+    monkeypatch.setattr(_envs, 'ncp_prefill_graph_buckets', '128,384,1024')
+    assert pg._stage_buckets('encoder', 512) == [128, 384]
+    assert pg._stage_buckets('predictor', 128) == [32, 96]

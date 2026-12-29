@@ -507,9 +507,8 @@ class PytorchEngineConfig:
             it defaults to 0.8, signifying the percentage of FREE GPU memory
             to be reserved for the k/v cache
         decode_phase_scheduling: NCP concept-clock scheduling (ignored by models without a
-            four-token concept clock). Defaults to "align" on CUDA (groups ready requests and
-            allows a running row to wait once for up to three decode steps) and to "off" on
-            Ascend unless the caller explicitly opts into "align". "admission" only reorders
+            four-token concept clock). Defaults to "align", which groups ready requests and allows
+            a running row to wait once for up to three decode steps. "admission" only reorders
             ready prefill requests; "off" preserves the original request order.
         prefill_interval: Interval to perform prefill,
             Default 16.
@@ -669,14 +668,9 @@ class PytorchEngineConfig:
     communication_backend: Literal['nccl', 'auto'] = 'nccl'
     moe_backend: Literal['default', 'deepgemm_mega_moe'] = 'default'
 
-    # None resolves by device_type in __post_init__: CUDA keeps the validated
-    # 'align' default (silent); Ascend defaults to 'off' until the align
-    # accuracy issue is fixed, unless the caller explicitly opts into 'align'.
-    decode_phase_scheduling: Literal['off', 'admission', 'align'] | None = None
+    decode_phase_scheduling: Literal['off', 'admission', 'align'] = 'align'
 
     def __post_init__(self):
-        if self.decode_phase_scheduling is None:
-            self.decode_phase_scheduling = 'off' if self.device_type in ('ascend', 'npu') else 'align'
         if self.decode_phase_scheduling not in ('off', 'admission', 'align'):
             raise ValueError('decode_phase_scheduling must be off, admission or align.')
         """Check input validation."""

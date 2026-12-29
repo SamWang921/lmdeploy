@@ -1,7 +1,6 @@
 # Copyright (c) 2024, OpenMMLab and DeepLink. All rights reserved.
 # this file implements the cudagraph for ascend backend.
 import functools
-import os
 from contextlib import ExitStack
 from typing import Any
 
@@ -16,30 +15,8 @@ from lmdeploy.pytorch.model_inputs import StepContext, get_step_ctx_manager
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMeta
 from lmdeploy.utils import get_logger
 
-def _reset_index_state_caches() -> None:
-    """Best-effort cleanup of MLA per-step record-index caches owned by
-    captured graphs that the runner just released."""
-    try:
-        from lmdeploy.pytorch.backends.default.mla_projection import reset_index_state_caches
-        reset_index_state_caches()
-    except Exception:
-        pass
-
-
-def _release_index_state_caches_for_scope(scope) -> None:
-    try:
-        from lmdeploy.pytorch.backends.default.mla_projection import (
-            release_index_state_caches_for_scope,
-        )
-        release_index_state_caches_for_scope(scope)
-    except Exception:
-        pass
-
-
 logger = get_logger('lmdeploy')
 
-# Verbose graph-key logging for capture/replay diagnosis (off by default).
-_GRAPH_DEBUG = _envs.ncp_graph_debug
 BuffType = dict[str, Tensor]
 
 
@@ -592,7 +569,7 @@ class AscendGraphRunner(GraphRunner):
         if graph_key in self._runner_map:
             if decode_cache is not None:
                 decode_cache.hit(graph_key)
-            if _GRAPH_DEBUG:
+            if _envs.ncp_graph_debug:
                 logger.info(f'AscendGraphRunner forward key={graph_key}')
             return self._runner_map[graph_key].forward(**kwargs)
         is_warmup = is_preparing_prefill()
@@ -603,7 +580,7 @@ class AscendGraphRunner(GraphRunner):
                     compatible = find_compatible(graph_key, self._runner_map)
                     if compatible is not None:
                         decode_cache.hit(compatible)
-                        if _GRAPH_DEBUG:
+                        if _envs.ncp_graph_debug:
                             logger.info(f'AscendGraphRunner reuse key={graph_key} compatible={compatible}')
                         return self._runner_map[compatible].forward(**kwargs)
             admit, victim = decode_cache.admit(graph_key, len(self._runner_map), is_warmup)
@@ -615,7 +592,6 @@ class AscendGraphRunner(GraphRunner):
                 torch.npu.synchronize()
                 del self._runner_map[victim]
                 decode_cache.evicted(victim)
-                _release_index_state_caches_for_scope(victim)
                 if not self._runner_map:
                     self.graph_pool_handle = None
         if self.graph_pool_handle is None:
@@ -631,19 +607,11 @@ class AscendGraphRunner(GraphRunner):
             device=self.device,
             is_mla=self.is_mla,
         )
-        try:
-            from lmdeploy.pytorch.backends.default.mla_projection import index_state_scope
-        except Exception:
-            index_state_scope = None
-        if index_state_scope is not None:
-            with index_state_scope(graph_key):
-                output = runner.capture(**kwargs)
-        else:
-            output = runner.capture(**kwargs)
+        output = runner.capture(**kwargs)
         self._runner_map[graph_key] = runner
         if decode_cache is not None:
             decode_cache.captured(graph_key, is_warmup)
-        if _GRAPH_DEBUG:
+        if _envs.ncp_graph_debug:
             logger.info(f'AscendGraphRunner capture key={graph_key} warmup_phase={is_warmup}')
         # The capture warmup forward has already advanced stateful model
         # state (e.g. NCP GDN recurrent state) once. Return its output
@@ -677,14 +645,11 @@ class AscendGraphRunner(GraphRunner):
         self._runner_map.clear()
         if getattr(self, '_decode_cache', None) is not None:
             self._decode_cache.clear()
-        for stage in self._stage_graphs or ():
+        for stage in getattr(self, '_stage_graphs', None) or ():
             try:
                 stage.reset()
             except Exception as e:
                 logger.warning(f"AscendGraphRunner.reset: stage.reset error: {e!r}")
-        # Captured decode graphs are gone; drop their per-step record-index
-        # caches so the registry cannot grow without bound across resets.
-        _reset_index_state_caches()
         self.graph_pool_handle = None
         torch.npu.empty_cache()
 
@@ -719,10 +684,4 @@ class AscendGraphRunner(GraphRunner):
 
     def get_prefill_warmup_token_sizes(self) -> list[int]:
         """Return extra single-batch token sizes to warm up before serving."""
-        for stage in self._stage_graphs or ():
-            getter = getattr(stage, 'get_capture_token_sizes', None)
-            if callable(getter):
-                sizes = list(getter() or [])
-                if sizes:
-                    return sizes
-        return []
+        return self._stage_graphs[0].get_capture_token_sizes() if self._stage_graphs else []

@@ -3,19 +3,19 @@
 import pytest
 import torch
 
-torch_npu = pytest.importorskip('torch_npu')
-if not torch.npu.is_available():
-    pytest.skip('Ascend NPU is required', allow_module_level=True)
-
-from lmdeploy.pytorch.backends.ascend.gated_delta_chunk import (  # noqa: E402
+from lmdeploy.pytorch.backends.ascend.gated_delta_chunk import (
     AscendGatedDeltaChunkImpl,
 )
-from lmdeploy.pytorch.backends.gated_delta_chunk import (  # noqa: E402
+from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
     GatedDeltaChunkWeights,
     GatedDeltaDecodeMetadata,
 )
+
+pytest.importorskip('torch_npu')
+if not torch.npu.is_available():
+    pytest.skip('Ascend NPU is required', allow_module_level=True)
 
 
 def _make_weights(impl, spec, hidden, seed=13):

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from dataclasses import replace
 from functools import partial
+from runpy import run_path
 from types import SimpleNamespace
 
 import numpy as np
@@ -325,7 +326,6 @@ def test_capacity_denial_does_not_allocate_partial_request_state():
 
 
 def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
-
     config = AutoModelConfigBuilder.build(make_config(linear_key_head_dim=3, linear_value_head_dim=5))
     specs = {spec.name: spec for spec in config.state_cache_specs}
     assert specs['gdn_recurrent'].shape == (4, 5, 3)
@@ -338,9 +338,6 @@ def test_recurrent_state_axes_with_unequal_key_and_value_dimensions():
 
 @pytest.mark.parametrize('override, ncp, qwen', [(None, True, False), ('0', False, False), ('1', True, True)])
 def test_recurrent_state_defaults(monkeypatch, override, ncp, qwen):
-    from runpy import run_path
-
-
     key = 'LMDEPLOY_FP32_MAMBA_SSM_DTYPE'
     if override is None:
         monkeypatch.delenv(key, raising=False)
@@ -353,7 +350,6 @@ def test_recurrent_state_defaults(monkeypatch, override, ncp, qwen):
 
 
 def test_recurrent_state_dtype_follows_fp32_mamba_ssm_env(monkeypatch):
-
     hf_config = make_config(linear_key_head_dim=16, linear_value_head_dim=32)
     monkeypatch.setattr(envs, 'fp32_gdn_state', False)
     bf16_cfg = AutoModelConfigBuilder.build(hf_config)

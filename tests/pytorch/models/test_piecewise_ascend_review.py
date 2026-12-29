@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from lmdeploy.pytorch.backends.ascend.graph_runner import AscendGraphRunner
+from lmdeploy.pytorch.models.ncp import decode_graph
 from lmdeploy.pytorch.models.ncp import prefill_graph_ascend as pg
 
 
@@ -135,3 +136,17 @@ def test_stage_buckets_and_text_warmup(monkeypatch):
     monkeypatch.setenv('NCP_PREFILL_GRAPH_BUCKETS', '128,384,1024')
     assert pg._stage_buckets('encoder', 512) == [128, 384]
     assert pg._stage_buckets('predictor', 128) == [32, 96]
+
+
+def test_ascend_stateful_warmup_uses_stage_buckets(monkeypatch):
+    monkeypatch.setattr(decode_graph, 'get_backend', lambda: SimpleNamespace(get_name=lambda: 'ascend'))
+    monkeypatch.setenv('NCP_PREFILL_GRAPH_BUCKETS', '64,384,1024')
+    model = decode_graph.NCPGraphMixin()
+    model.model = SimpleNamespace(gdn_workspace=SimpleNamespace(max_rows=1024))
+    stage = pg.AscendNCPStageGraph(_FakeStack(), None, 1024)
+    runner = SimpleNamespace(model=model, backend_config=SimpleNamespace(eager_mode=False),
+                             cache_config=SimpleNamespace(max_batches=1), _stage_graphs=[stage],
+                             _prefill_cap=1024, get_capture_batch_sizes=lambda: [1],
+                             get_prefill_warmup_token_sizes=stage.get_capture_token_sizes)
+    samples = AscendGraphRunner.get_stateful_graph_samples(runner)
+    assert [lengths for _, lengths, decoding in samples if not decoding] == [(64,), (384,), (1024,)]

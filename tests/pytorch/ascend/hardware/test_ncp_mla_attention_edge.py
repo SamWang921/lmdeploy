@@ -3,14 +3,14 @@
 import pytest
 import torch
 
-torch_npu = pytest.importorskip('torch_npu')
-if not torch.npu.is_available():
-    pytest.skip('Ascend NPU is required', allow_module_level=True)
-
-from lmdeploy.pytorch.kernels.ascend.triton_ops.mla_attention import (  # noqa: E402
+from lmdeploy.pytorch.kernels.ascend.triton_ops.mla_attention import (
     batched_mla_attention,
     batched_mla_attention_headinner,
 )
+
+pytest.importorskip('torch_npu')
+if not torch.npu.is_available():
+    pytest.skip('Ascend NPU is required', allow_module_level=True)
 
 
 def _edge_inputs(rows=1, heads=2, rank=128, qk_dim=64, pos_dim=64, v_dim=64):

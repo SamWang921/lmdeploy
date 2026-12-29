@@ -1,11 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """GDN edge-case regressions: skew guard, cache refresh and state isolation."""
+from types import SimpleNamespace
+
 import torch
 
-from lmdeploy.pytorch.backends.ascend.gated_delta_chunk import (
-    AscendGatedDeltaChunkImpl,
-    _fla_npu_supported,
-)
+from lmdeploy.pytorch.backends.ascend import gated_delta_chunk as gdn
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
@@ -15,7 +14,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
 
 
 def test_gdn_prefill_skew_batch_guard():
-    impl = AscendGatedDeltaChunkImpl.__new__(AscendGatedDeltaChunkImpl)
+    impl = gdn.AscendGatedDeltaChunkImpl
     # [4033, 1, ...] style skew: padding 4033 to 4032+64 inflates >2x
     # relative to per-request BT=64 rounding.
     assert impl._prefill_batch_skewed([4033, 2, 2, 2])
@@ -25,20 +24,20 @@ def test_gdn_prefill_skew_batch_guard():
     assert not impl._prefill_batch_skewed([])
 
 
-def test_gdn_fla_npu_geometry_and_dtype_guard():
-    q = torch.zeros((4, 2, 4), dtype=torch.float32)
-    k = torch.zeros((4, 2, 4), dtype=torch.bfloat16)
-    v = torch.zeros((4, 2, 4), dtype=torch.bfloat16)
-    # Tiny KD=VD=4 geometry is rejected; bf16-only output is enforced.
-    assert not _fla_npu_supported(q, k, v, torch.bfloat16)
-    k128 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
-    v128 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
-    assert not _fla_npu_supported(q, k128, v128, torch.float32)
+def test_gdn_fla_npu_geometry_and_dtype_guard(monkeypatch):
+    monkeypatch.setattr(gdn, '_fla_chunk_fwd', object())
+    q = SimpleNamespace(shape=(4, 2, 128), device=torch.device('cpu'))
+    assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    q.device = SimpleNamespace(type='npu')
+    assert gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    assert not gdn._fla_npu_supported(q, q, q, torch.float32)
+    q.shape = (4, 2, 4)
+    assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
 
 
 def test_gdn_derived_cache_refresh_in_place_under_inference_mode():
     spec = GatedDeltaChunkBuildSpec(2, 4, 4, 4, 4, 1e-6)
-    impl = AscendGatedDeltaChunkImpl(spec)
+    impl = gdn.AscendGatedDeltaChunkImpl(spec)
     channels = 2 * 2 * 4 + 4 * 4
     conv = torch.randn(channels, 4, dtype=torch.bfloat16)
     dt = torch.randn(4, dtype=torch.bfloat16)
@@ -88,7 +87,7 @@ def test_gdn_fp32_state_bf16_conv_long_recurrence_and_request_isolation():
     beta = torch.rand((R, T, H), generator=gen) * 0.8 + 0.1
     g = -torch.rand((R, T, H), generator=gen) * 0.05
     s0 = torch.randn((R, H, V, K), generator=gen) * 0.1
-    impl = AscendGatedDeltaChunkImpl.__new__(AscendGatedDeltaChunkImpl)
+    impl = gdn.AscendGatedDeltaChunkImpl(GatedDeltaChunkBuildSpec(H, H, K, V, 4, 1e-6))
     scale = K ** -0.5
 
     out, final = impl._chunked_recurrent_b(q, k, v, beta, g, s0.clone(), scale, torch.float32)
@@ -119,7 +118,7 @@ def test_gdn_fp32_state_bf16_conv_long_recurrence_and_request_isolation():
 def test_gdn_forward_accepts_fp32_recurrent_and_bf16_conv_state():
     gen = torch.Generator().manual_seed(7)
     spec = GatedDeltaChunkBuildSpec(1, 2, 4, 4, 4, 1e-6)
-    impl = AscendGatedDeltaChunkImpl(spec)
+    impl = gdn.AscendGatedDeltaChunkImpl(spec)
     hidden = 8
     channels = 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim
     projection = torch.randn((sum(impl.split_sizes), hidden), generator=gen).bfloat16() * 0.1

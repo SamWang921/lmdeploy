@@ -18,6 +18,7 @@ from torch.nn import functional as F
 
 from lmdeploy.pytorch.backends.ascend import AscendOpsBackend
 from lmdeploy.pytorch.backends.ascend import concept_state as ascend_concept
+from lmdeploy.pytorch.backends.ascend import gated_delta_chunk as ascend_gdn
 from lmdeploy.pytorch.backends.ascend import mla_projection as ascend_mla
 from lmdeploy.pytorch.backends.ascend.cache import AscendCacheBackend
 from lmdeploy.pytorch.backends.ascend.mudd import AscendSelfMuddImpl
@@ -36,6 +37,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkMetadata,
     GatedDeltaChunkState,
     GatedDeltaChunkWeights,
+    GatedDeltaDecodeMetadata,
 )
 from lmdeploy.pytorch.backends.mla_projection import MLAProjectionBuildSpec, MLAProjectionWeights
 from lmdeploy.pytorch.backends.mudd import (
@@ -187,7 +189,6 @@ def test_has_module_spec_rejects_pep420_namespace_package(tmp_path, monkeypatch)
     package.mkdir()
     (package / '__init__.py').write_text('', encoding='utf-8')
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(importlib.util, 'find_spec', importlib.util.find_spec)
     importlib.invalidate_caches()
     assert ncp_cfg._has_module_spec('ncp_namespace_only') is False
     assert ncp_cfg._has_module_spec('ncp_real_package') is True
@@ -776,3 +777,42 @@ def test_ascend_temperature_in_place_and_codebooks():
     books = torch.randn(3, 5, 4)
     composed = AscendOpsBackend.build_op(ConceptStateBuildSpec()).compose_codebooks(scores, books)
     assert torch.equal(composed, DefaultConceptStateImpl().compose_codebooks(scores, books))
+
+
+def test_ascend_mla_prefill_crosses_chunk_and_page_boundaries():
+    gen = torch.Generator().manual_seed(57)
+    heads, qk, pos, value, rank, hidden = 2, 4, 4, 8, 8, 16
+    history, count, page_size = 21, 137, 16
+    weights = _mla_weights(gen, heads, qk, pos, value, rank, hidden, 8)
+    key_weight = weights.kv_up.view(heads, qk + value, rank)[:, :qk].contiguous()
+    pages = torch.randn(10, page_size, 1, rank + pos, generator=gen).bfloat16()
+    scales = torch.rand(10, page_size, heads, generator=gen)
+    meta = SimpleNamespace(block_offsets=torch.randperm(10, generator=gen)[None].int())
+    q, k = torch.randn(2, count, hidden, generator=gen).bfloat16()
+    args = (q, k, torch.arange(history, history + count), torch.rand(pos // 2, generator=gen),
+            1.346, weights, key_weight)
+    expected = DefaultMLAProjectionImpl().forward_compact(
+        *args, pages.clone(), scales.clone(), meta, (history,), (count,))
+    actual = ascend_mla.AscendMLAProjectionImpl().forward_compact(
+        *args, pages, scales, meta, (history,), (count,))
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=1e-4)
+
+
+def test_ascend_gdn_torch_decode_preserves_padding(monkeypatch):
+    spec, weights, gen = _gdn_fixture()
+    q, k, v = torch.randn(3, 4, 8, generator=gen).bfloat16()
+    conv = torch.randn(4, 32, 3, generator=gen).bfloat16()
+    rec = torch.randn(4, 4, 4, 4, generator=gen)
+    conv[0].fill_(float('nan'))
+    rec[0].fill_(float('nan'))
+    state = GatedDeltaChunkState(conv.clone(), rec.clone())
+    expected_state = GatedDeltaChunkState(conv, rec)
+    meta = GatedDeltaDecodeMetadata(torch.tensor([2, 0, 1, 0]))
+    expected = DefaultGatedDeltaChunkImpl(spec).forward(q, k, v, weights, expected_state, meta, None)
+    monkeypatch.setattr(ascend_gdn, 'stream_capturing', lambda _: True)
+    monkeypatch.setattr(ascend_gdn, 'gdn_decode_batched_state_update', None)
+    monkeypatch.setattr(ascend_gdn, 'gather_masked_rows', None)
+    actual = ascend_gdn.AscendGatedDeltaChunkImpl(spec).forward(q, k, v, weights, state, meta, None)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(state.conv_state, conv, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(state.recurrent_state, rec, rtol=0, atol=0, equal_nan=True)

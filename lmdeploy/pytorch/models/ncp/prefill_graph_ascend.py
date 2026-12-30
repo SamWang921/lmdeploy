@@ -121,7 +121,7 @@ class AscendNCPStageGraph:
                                    f'indexed={indexed} stage={stack.stage}, falling back to eager: {e!r}')
                     return eager()
         hidden, sources = result
-        return hidden[:n], tuple(s[:n] for s in sources)
+        return hidden[:n].clone(), tuple(s[:n].clone() for s in sources)
 
     def execution_rows(self, rows, resumed):
         """Count the rows the current graph or eager fallback would execute."""

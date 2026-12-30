@@ -232,7 +232,7 @@ class NCPGraphMixin(CudaGraphMixin):
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
     def create_prefill_stage_graphs_ascend(self, max_tokens, graph_pool=None):
-        """Build one Ascend piecewise prefill plan per stage."""
+        """Build one Ascend piecewise prefill plan per stage sharing one pool."""
         from .prefill_graph_ascend import AscendNCPStageGraph
 
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)

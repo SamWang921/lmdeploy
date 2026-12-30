@@ -669,6 +669,9 @@ class AscendGraphRunner(GraphRunner):
         """Capture batch sizes."""
         if self.cache_config.cudagraph_capture_batch_sizes is not None:
             return super().get_capture_batch_sizes()
+        default_sizes = getattr(self.model, 'get_default_decode_capture_sizes', None)
+        if callable(default_sizes):
+            return list(default_sizes(self.cache_config.max_batches))
         return _get_capture_batch_size_impl(self.cache_config.max_batches)
 
     def get_prefill_warmup_token_sizes(self) -> list[int]:

@@ -1,3 +1,4 @@
+# Copyright (c) OpenMMLab. All rights reserved.
 # Copyright (c) 2024, OpenMMLab and DeepLink. All rights reserved.
 # this file implements the cudagraph for ascend backend.
 import functools
@@ -26,7 +27,7 @@ def _is_sparse_attention(graph_meta: CudaGraphMeta) -> bool:
 
 
 def _make_prefill_stage_graphs(model: torch.nn.Module, cache_config: CacheConfig,
-                               backend_config: BackendConfig):
+                               backend_config: BackendConfig, graph_pool: Any = None):
     """Build stage graphs when the model supports Ascend piecewise prefill."""
     if not _envs.ncp_prefill_piecewise:
         return None
@@ -36,7 +37,7 @@ def _make_prefill_stage_graphs(model: torch.nn.Module, cache_config: CacheConfig
     if factory is None:
         return None
     try:
-        return factory(cache_config.max_prefill_token_num)
+        return factory(cache_config.max_prefill_token_num, graph_pool=graph_pool)
     except Exception as e:
         logger.warning(f'NCP ascend piecewise prefill stage graphs unavailable, '
                        f'falling back to eager: {e!r}')
@@ -350,6 +351,7 @@ class AscendSingleGraphRunner:
         context = self.ctx_mgr.current_context()
         self.model.update_context_cudagraph(self.meta, context)
         current_stream = torch.npu.current_stream()
+        capture_stream = None if current_stream == torch.npu.default_stream() else current_stream
 
         # warmup
         warmup_output = self.model(**padded_kwargs)
@@ -363,7 +365,7 @@ class AscendSingleGraphRunner:
                     aclgraph,
                     auto_dispatch_capture=True,
                     pool=self.pool,
-                    stream=current_stream,
+                    stream=capture_stream,
                 ):
                     graph_output = self.model(**padded_kwargs)
         finally:
@@ -443,14 +445,15 @@ class AscendGraphRunner(GraphRunner):
         self.is_mla = is_mla
         # NCP piecewise prefill stage graphs (fail-soft: None unless
         # NCP_PREFILL_PIECEWISE=1 and the model provides an ascend factory).
-        self._stage_graphs = _make_prefill_stage_graphs(model, cache_config, backend_config)
+        self._stage_graphs = _make_prefill_stage_graphs(
+            model, cache_config, backend_config, graph_pool=self.graph_pool_handle)
         if self._stage_graphs:
             stage_cap = max(self._stage_graphs[0].get_capture_token_sizes() or [0])
             self._prefill_cap = min(stage_cap, cache_config.max_prefill_token_num)
         else:
             self._prefill_cap = 0
         limit = getattr(model, 'decode_graph_limit', None)
-        self._decode_cache = (DecodeGraphCachePolicy(limit, getattr(model, 'decode_graph_min_uses', 1))
+        self._decode_cache = (DecodeGraphCachePolicy(limit, min(2, getattr(model, 'decode_graph_min_uses', 1)))
                               if limit is not None else None)
 
     def check_enable_graph(self):
@@ -578,7 +581,7 @@ class AscendGraphRunner(GraphRunner):
                 torch.npu.synchronize()
                 del self._runner_map[victim]
                 decode_cache.evicted(victim)
-                if not self._runner_map:
+                if not self._runner_map and not self._stage_graphs:
                     self.graph_pool_handle = None
         if self.graph_pool_handle is None:
             self.graph_pool_handle = torch.npu.graph_pool_handle()

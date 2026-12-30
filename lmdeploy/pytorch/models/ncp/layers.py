@@ -55,8 +55,7 @@ def _piecewise_boundary_for_backend(forward, backend_name):
     """Share the boundary for an unbound layer method without retaining a model
     instance (backend name is part of the cache key)."""
     if backend_name == 'ascend':
-        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import (PaddedTensorOutputAdapter,
-                                                                             eager_boundary)
+        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
     else:
         from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import PaddedTensorOutputAdapter, eager_boundary
 

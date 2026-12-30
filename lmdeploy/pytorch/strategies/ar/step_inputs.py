@@ -22,8 +22,12 @@ from lmdeploy.pytorch.model_inputs import ModelInputs, ModelInputsDelta
 
 from ..base.model_agent import ExtraInputs, ExtraOutputs, StoppingCriteria
 from ..base.step_inputs import StepInputs
-from .model_inputs import (get_model_inputs_next_decoding, index_select_model_inputs, merge_model_inputs,
-                           select_prefill_model_inputs)
+from .model_inputs import (
+    get_model_inputs_next_decoding,
+    index_select_model_inputs,
+    merge_model_inputs,
+    select_prefill_model_inputs,
+)
 
 
 def step_sampling_delta(sampling_delta: SamplingInputsDelta,

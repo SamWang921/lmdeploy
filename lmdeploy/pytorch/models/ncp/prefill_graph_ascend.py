@@ -2,6 +2,8 @@
 """Ascend piecewise prefill with eager boundaries for stateful GDN and MLA operations."""
 from dataclasses import replace
 
+import torch
+
 from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import (
     PiecewiseGraphBuild,
     PiecewiseGraphManager,
@@ -32,7 +34,7 @@ def _stage_buckets(stage, max_tokens):
 class AscendNCPStageGraph:
     """Capture and replay the graphable parts of one NCP prefill stage."""
 
-    def __init__(self, stack, routes, max_tokens):
+    def __init__(self, stack, routes, max_tokens, graph_pool=None):
         for layer in stack.layers:
             layer.attention.enable_piecewise_cuda_graph()
         self.stack = stack
@@ -40,6 +42,7 @@ class AscendNCPStageGraph:
         self.max_tokens = max_tokens
         self.buckets = _stage_buckets(stack.stage, max_tokens)
         self.manager = PiecewiseGraphManager(self)
+        self._graph_pool = graph_pool
         self._dead_descriptors: set[tuple[int, bool]] = set()
 
     def reset(self):
@@ -108,9 +111,12 @@ class AscendNCPStageGraph:
                 try:
                     result = self.manager.prepare(descriptor, args)
                 except Exception as e:
-                    count_failsoft('oom' if _is_oom_error(e) else 'capture_error',
+                    is_oom = _is_oom_error(e)
+                    count_failsoft('oom' if is_oom else 'capture_error',
                                    f'stage={stack.stage} bucket={bucket} indexed={indexed}: {e!r}')
                     self._dead_descriptors.add(descriptor)
+                    if is_oom and hasattr(torch, 'npu') and torch.npu.is_available():
+                        torch.npu.empty_cache()
                     logger.warning(f'NCP ascend piecewise capture failed for bucket={bucket} '
                                    f'indexed={indexed} stage={stack.stage}, falling back to eager: {e!r}')
                     return eager()
@@ -171,9 +177,14 @@ class AscendNCPStageGraph:
         """Trace the padded stage with live cache operations at graph
         boundaries."""
         inputs = self._inputs(bucket, args)
+        if stream is None and hasattr(torch, 'npu') and torch.npu.is_available():
+            cur = torch.npu.current_stream()
+            if cur != torch.npu.default_stream():
+                stream = cur
         graph = trace_piecewise_npu_graph(lambda *xs: self._forward(args, xs, args['frame']), inputs,
                                           warmup_iterations=0, bridge_pool=bridges,
-                                          frame_inputs=args['frame'], stream=stream)
+                                          frame_inputs=args['frame'], stream=stream,
+                                          graph_pool=self._graph_pool)
         return PiecewiseGraphBuild(plan=graph, output=graph.output)
 
     def replay(self, graph, args):

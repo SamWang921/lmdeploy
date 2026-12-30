@@ -728,6 +728,7 @@ def trace_piecewise_npu_graph(
     bridge_pool: AscendReusableBridgePool | None = None,
     frame_inputs: Mapping[str, Any] | None = None,
     stream: torch.npu.Stream | None = None,
+    graph_pool: tuple[int, int] | None = None,
 ) -> PiecewiseGraphPlan:
     """Warm up and directly trace a fixed-shape callable into a plan.
 
@@ -769,7 +770,7 @@ def trace_piecewise_npu_graph(
             static.copy_(example)
     capture_stream.synchronize()
 
-    graph_pool = AscendGraphAPI.graph_pool_handle()
+    graph_pool = AscendGraphAPI.graph_pool_handle() if graph_pool is None else graph_pool
     bridge_pool = AscendReusableBridgePool() if bridge_pool is None else bridge_pool
     frame_inputs = {} if frame_inputs is None else frame_inputs
     with torch.npu.stream(capture_stream), torch.inference_mode():

@@ -231,13 +231,16 @@ class NCPGraphMixin(CudaGraphMixin):
                                    max_packed_tokens=packed_limit)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
-    def create_prefill_stage_graphs_ascend(self, max_tokens):
+    def create_prefill_stage_graphs_ascend(self, max_tokens, graph_pool=None):
         """Build one Ascend piecewise prefill plan per stage."""
         from .prefill_graph_ascend import AscendNCPStageGraph
 
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
+        if graph_pool is None and hasattr(torch, 'npu') and torch.npu.is_available():
+            graph_pool = torch.npu.graph_pool_handle()
         return tuple(AscendNCPStageGraph(stack, self.model.mudd.routes[stack.stage],
-                                         max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
+                                         max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)),
+                                         graph_pool=graph_pool)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
     _graph_backends = ('cuda', 'ascend')
@@ -267,6 +270,9 @@ class NCPGraphMixin(CudaGraphMixin):
                 and all(h > 0 for h in data.concept.history_lengths))
 
     def _decode_graph_pages(self, pages_per_request, block_size):
+        # Ascend gathers the entire captured table. Grow it with live history.
+        if get_backend().get_name() == 'ascend':
+            return 0
         # Size the page *indices* for the equal share of this worker's KV pool.
         # A skewed batch can still select a wider bucket for either clock.
         stages = (self.model.encoder, self.model.predictor, self.model.decoder)

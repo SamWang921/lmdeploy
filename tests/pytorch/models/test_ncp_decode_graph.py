@@ -234,3 +234,62 @@ def test_support_cuda_graph_history_window_is_ascend_only(monkeypatch, backend_n
         assert support(16384, 2048, dynamic=True) is True
         monkeypatch.setattr(ascend_mla, 'batched_mla_attention_dynamic_decode', None)
         assert support(2048, 2048, dynamic=True) is False
+
+
+@pytest.mark.parametrize('cache_backend_name', ['default', 'ascend'])
+def test_warmup_stateful_graphs_restores_strided_and_contiguous_pools(monkeypatch, cache_backend_name):
+    from lmdeploy.pytorch.backends.ascend.cache import AscendCacheBackend
+    from lmdeploy.pytorch.backends.default.cache import DefaultCacheBackend
+    from lmdeploy.pytorch.engine.cache_engine.layout import CachePool
+    from lmdeploy.pytorch.engine.model_agent import warmup as warmup_mod
+
+    cache_backend = AscendCacheBackend if cache_backend_name == 'ascend' else DefaultCacheBackend
+    monkeypatch.setattr(warmup_mod, 'get_backend',
+                        lambda: SimpleNamespace(get_cache_backend=lambda: cache_backend))
+
+    block_tensor = torch.arange(2 * 6 * 4, dtype=torch.float32).reshape(2, 6, 4)
+    state_axis1 = torch.arange(3 * 5 * 2, dtype=torch.float32).reshape(3, 5, 2) + 100.0
+    state_axis0 = torch.arange(5 * 2, dtype=torch.float32).reshape(5, 2) + 200.0
+    orig = (block_tensor.clone(), state_axis1.clone(), state_axis0.clone())
+
+    cache = SimpleNamespace(
+        cache_config=SimpleNamespace(kernel_block_size=64),
+        gpu_allocation=SimpleNamespace(pools=(CachePool(block_tensor, entry_axis=1),)),
+    )
+    state = SimpleNamespace(
+        allocation=SimpleNamespace(
+            pools=(CachePool(state_axis1, entry_axis=1), CachePool(state_axis0, entry_axis=0)),
+        ),
+    )
+
+    seen_zeroed = []
+
+    def fake_forward(inputs):
+        seen_zeroed.append((
+            block_tensor[:, 1:3].abs().max().item(),
+            state_axis1[:, 1:3].abs().max().item(),
+            state_axis0[1:3].abs().max().item(),
+        ))
+        # Mutate borrowed slices during warmup to prove restore overwrites them.
+        block_tensor[:, 1:3].fill_(-1.0)
+        state_axis1[:, 1:3].fill_(-2.0)
+        state_axis0[1:3].fill_(-3.0)
+
+    warmup_mod.warmup_stateful_graphs([((7, 4), (1, 1), True)], cache, state, fake_forward)
+
+    assert seen_zeroed == [(0.0, 0.0, 0.0)]
+    assert torch.equal(block_tensor, orig[0])
+    assert torch.equal(state_axis1, orig[1])
+    assert torch.equal(state_axis0, orig[2])
+
+    def failing_forward(inputs):
+        block_tensor[:, 1:3].fill_(-9.0)
+        state_axis1[:, 1:3].fill_(-9.0)
+        raise RuntimeError('warmup boom')
+
+    with pytest.raises(RuntimeError, match='warmup boom'):
+        warmup_mod.warmup_stateful_graphs([((7, 4), (1, 1), True)], cache, state, failing_forward)
+
+    assert torch.equal(block_tensor, orig[0])
+    assert torch.equal(state_axis1, orig[1])
+    assert torch.equal(state_axis0, orig[2])

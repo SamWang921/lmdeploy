@@ -99,9 +99,13 @@ def build_pipe(model_path, backend, trust_remote_code=False, **kwargs):
             if hasattr(TurbomindEngineConfig, key):
                 setattr(engine_config, key, value)
     else:
-        engine_config = PytorchEngineConfig()
+        device_type = kwargs.get('device', kwargs.get('device_type'))
+        engine_config = (PytorchEngineConfig(device_type=device_type)
+                         if device_type is not None else PytorchEngineConfig())
         for key, value in kwargs.items():
             key = 'device_type' if key == 'device' else key
+            if key == 'decode_phase_scheduling' and value is None:
+                continue
             if hasattr(PytorchEngineConfig, key):
                 setattr(engine_config, key, value)
         if kwargs.get('adapters', None):

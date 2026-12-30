@@ -1,5 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
+from contextlib import contextmanager
 from operator import index as as_index
 from typing import TYPE_CHECKING
 
@@ -80,3 +82,16 @@ class CacheBackend(ABC):
                           plan: torch.Tensor, copy_mask: torch.Tensor) -> None:
         """Copy selected state slots on the forward stream."""
         raise NotImplementedError('This cache backend does not support decode snapshots.')
+
+    @staticmethod
+    @contextmanager
+    def borrow_warmup_views(borrowed: Sequence[torch.Tensor]):
+        """Snapshot, zero, and restore borrowed warmup slices on device."""
+        saved = [view.clone() for view in borrowed]
+        try:
+            for view in borrowed:
+                view.zero_()
+            yield
+        finally:
+            for dst, src in zip(borrowed, saved):
+                dst.copy_(src)

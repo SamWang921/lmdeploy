@@ -12,11 +12,10 @@ try:
     from ...kernels.ascend.triton_ops.mla_attention import (
         batched_mla_attention_dynamic_decode,
         batched_mla_attention_headinner,
-        prefill_mla_attention_cube,
         write_kv_decode_masked,
     )
 except ImportError:
-    prefill_mla_attention_cube = write_kv_decode_masked = None
+    write_kv_decode_masked = None
     batched_mla_attention_dynamic_decode = batched_mla_attention_headinner = None
 
 
@@ -105,9 +104,6 @@ class AscendMLAProjectionImpl(DefaultMLAProjectionImpl):
     def _attend_compact_prefill_vectorized(q, history, records, scales, gain, key_weight, value_weight,
                                            rank, qk_dim, scale_factor):
         """Gather each request once and apply the causal mask only to the score matrix."""
-        if q.device.type == 'npu' and q.dtype == torch.bfloat16 and prefill_mla_attention_cube is not None:
-            return prefill_mla_attention_cube(q, history, records, scales, gain, key_weight, value_weight,
-                                              rank, qk_dim, scale_factor)
         count, heads = q.shape[:2]
         q_scaled = q[:, :, :qk_dim] * gain
         absorbed = (q_scaled.transpose(0, 1) @ key_weight).transpose(0, 1).float()

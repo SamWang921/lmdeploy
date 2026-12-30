@@ -159,8 +159,8 @@ def test_public_phase_scheduling_modes():
     assert PytorchEngineConfig().decode_phase_scheduling == 'align'
     for mode in ('off', 'admission', 'align'):
         assert PytorchEngineConfig(decode_phase_scheduling=mode).decode_phase_scheduling == mode
-    assert PytorchEngineConfig(device_type='ascend').decode_phase_scheduling == 'align'
-    assert PytorchEngineConfig(device_type='ascend', decode_phase_scheduling='off').decode_phase_scheduling == 'off'
+    assert PytorchEngineConfig(device_type='ascend').decode_phase_scheduling == 'off'
+    assert PytorchEngineConfig(device_type='ascend', decode_phase_scheduling='align').decode_phase_scheduling == 'align'
     with pytest.raises(ValueError, match='decode_phase_scheduling'):
         PytorchEngineConfig(decode_phase_scheduling='unknown')
 

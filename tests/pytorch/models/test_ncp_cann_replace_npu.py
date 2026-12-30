@@ -63,7 +63,7 @@ def test_concept_injection_npu_matches_reference():
     streams = tuple(torch.randn(16, 4096, generator=g).bfloat16().to(DEV) for _ in range(4))
     for prepared in (False, True):
         scale = weight if prepared else weight + 1.0
-        expected = (((_rms(hidden, scale, 1e-5)) * diag.float())).bfloat16()
+        expected = ((_rms(hidden, scale, 1e-5)) * diag.float()).bfloat16()
         got = op.forward(hidden, scale if prepared else weight, diag, prepared_scale=prepared)
         assert torch.equal(got, expected)
         added = op.forward_add(streams, hidden, scale if prepared else weight, diag, prepared_scale=prepared)

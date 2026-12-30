@@ -15,10 +15,13 @@ except ImportError:
     _fla_chunk_fwd = None
 
 try:
-    from ...kernels.ascend.triton_ops.gdn_decode_batched_state import gdn_decode_batched_state_update
+    from ...kernels.ascend.triton_ops.gdn_decode_batched_state import (
+        gdn_decode_batched_state_update,
+        gdn_finish_norm_gate,
+    )
     from ...kernels.ascend.triton_ops.gdn_state_io import gather_masked_rows, scatter_masked_rows
 except ImportError:
-    gdn_decode_batched_state_update = None
+    gdn_decode_batched_state_update = gdn_finish_norm_gate = None
     gather_masked_rows = scatter_masked_rows = None
 
 
@@ -59,11 +62,20 @@ def _unit_lower_inv(A: torch.Tensor) -> torch.Tensor:
     return X.reshape(*lead, L, L)
 
 
+def _refresh_projection(buffer, weight):
+    if (buffer is None or buffer.shape != weight.shape or buffer.dtype != weight.dtype
+            or buffer.device != weight.device):
+        return weight.contiguous()
+    return buffer.copy_(weight)
+
+
 class AscendGatedDeltaChunkImpl(DefaultGatedDeltaChunkImpl):
     def __init__(self, spec):
         super().__init__(spec)
         self._f32_weights_cache = None
         self._out_norm_gain_f32 = None
+        self._qzba_sizes = (self.key_width, *self.split_sizes[3:])
+        self._w_qzba = self._w_k = self._w_v = None
 
     def prepare_weights(self, weights):
         cached = self._f32_weights_cache or (None,) * 4
@@ -74,6 +86,19 @@ class AscendGatedDeltaChunkImpl(DefaultGatedDeltaChunkImpl):
         self._f32_weights_cache = (conv, bias, neg, conv_t)
         self._out_norm_gain_f32 = refresh_f32(weights.output_norm.float() + 1.0, self._out_norm_gain_f32)
 
+        q, k, v, z, beta, alpha = weights.projection.detach().split(self.split_sizes)
+        self._w_qzba = _refresh_projection(self._w_qzba, torch.cat((q, z, beta, alpha)))
+        self._w_k = _refresh_projection(self._w_k, k)
+        self._w_v = _refresh_projection(self._w_v, v)
+
+    def _project(self, q, k, v, weights):
+        if q.data_ptr() == k.data_ptr() == v.data_ptr() and q.shape == k.shape == v.shape:
+            return F.linear(q, weights.projection).split(self.split_sizes, dim=-1)
+        if self._w_qzba is None:
+            return super()._project(q, k, v, weights)
+        query, z, beta, alpha = F.linear(q, self._w_qzba).split(self._qzba_sizes, dim=-1)
+        return query, F.linear(k, self._w_k), F.linear(v, self._w_v), z, beta, alpha
+
     def _f32_weights(self, weights):
         if self._f32_weights_cache is None:
             self.prepare_weights(weights)
@@ -82,27 +107,37 @@ class AscendGatedDeltaChunkImpl(DefaultGatedDeltaChunkImpl):
     def _finish(self, core, z, weights):
         if core.device.type != 'npu':
             return super()._finish(core, z, weights)
-        norm = fused_rms_norm(core.float(), self._out_norm_gain_f32, self.spec.norm_eps).to(core.dtype)
-        hidden = (norm.float() * F.silu(z.float())).to(core.dtype)
+        gain = self._out_norm_gain_f32
+        if gain is None:
+            gain = weights.output_norm.float() + 1.0
+        width = core.size(-1)
+        if (gdn_finish_norm_gate is not None and core.dtype == z.dtype == torch.bfloat16
+                and 0 < width <= 256 and width & (width - 1) == 0):
+            hidden = gdn_finish_norm_gate(core, z, gain, self.spec.norm_eps)
+        else:
+            norm = fused_rms_norm(core.float(), gain, self.spec.norm_eps).to(core.dtype)
+            hidden = (norm.float() * F.silu(z.float())).to(core.dtype)
         return F.linear(hidden.flatten(1), weights.output)
 
     def _decode(self, raw, beta, decay_g, conv_weight, state, slots):
-        """Decode without reading device slot IDs on the host during graph capture."""
-        if not stream_capturing(raw):
-            return super()._decode(raw, beta, decay_g, conv_weight, state, slots)
+        """Use the same device-side update in eager and captured decode."""
         spec = self.spec
         nk, nv = spec.num_key_heads, spec.num_value_heads
         kd, vd = spec.key_head_dim, spec.value_head_dim
         conv, recurrent = state.conv_state, state.recurrent_state
         contiguous = conv.is_contiguous() and recurrent.is_contiguous()
-        decay = decay_g.exp()
-        if (gdn_decode_batched_state_update is not None and contiguous and conv.size(-1) == 3
+        if (raw.device.type == 'npu' and self._f32_weights_cache is not None
+                and slots.dtype in (torch.int32, torch.int64)
+                and gdn_decode_batched_state_update is not None and contiguous and conv.size(-1) == 3
                 and kd == vd and kd & (kd - 1) == 0 and raw.dtype == torch.bfloat16):
             core = raw.new_empty((len(raw), nv, vd))
             gdn_decode_batched_state_update(recurrent, conv, slots, raw, self._f32_weights_cache[3],
-                                            decay, beta, core, kd ** -0.5, 1e-6, nk, nv, kd, vd)
+                                            decay_g.exp(), beta, core, kd ** -0.5, 1e-6, nk, nv, kd, vd)
             return core
 
+        if not stream_capturing(raw):
+            return super()._decode(raw, beta, decay_g, conv_weight, state, slots)
+        decay = decay_g.exp()
         use_state_io = contiguous and gather_masked_rows is not None
         if use_state_io:
             history = gather_masked_rows(conv, slots)
@@ -144,7 +179,9 @@ class AscendGatedDeltaChunkImpl(DefaultGatedDeltaChunkImpl):
             for chunk in chunks:
                 self._prefill_chunked(*args, *chunk, core, raw.dtype)
         for request in requests:
-            if request[3] <= 1 or request[4] is not None:
+            if request[3] > 1 and request[4] is not None:
+                self._prefill_chunked(*args, *request[:4], core, raw.dtype, internal=request[4])
+            elif request[3] <= 1:
                 self._run_request(raw, beta, decay_g, conv_weight, state, core, request)
         return core
 
@@ -396,7 +433,7 @@ class AscendGatedDeltaChunkImpl(DefaultGatedDeltaChunkImpl):
 
     def _prefill_chunked(self, raw, beta, decay_g, conv_weight, conv_state,
                          recurrent_state, slot, start, offset, count,
-                         core_rows, out_dtype):
+                         core_rows, out_dtype, internal=None):
         """Preserve left-to-right FP32 convolution order before the chunked recurrence."""
         spec = self.spec
         nk = spec.num_key_heads
@@ -438,17 +475,30 @@ class AscendGatedDeltaChunkImpl(DefaultGatedDeltaChunkImpl):
             key = key.float()
             value = value.float()
 
-        if use_fla:
-            core, final = self._fla_npu_recurrent(
-                query, key, value, beta[offset:offset + count],
-                decay_g[offset:offset + count], s0,
-                spec.key_head_dim ** -0.5, out_dtype)
+        rec_fn = self._fla_npu_recurrent if use_fla else self._chunked_recurrent
+        scale = spec.key_head_dim ** -0.5
+        if internal is not None and 0 < internal[1] < count:
+            dest, end = internal
+            core_pre, s_mid = rec_fn(
+                query[:end], key[:end], value[:end],
+                beta[offset:offset + end], decay_g[offset:offset + end],
+                s0, scale, out_dtype)
+            s_mid = s_mid.float()
+            if dest > 0:
+                recurrent_state[dest].copy_(s_mid.to(recurrent_state.dtype))
+            core_suf, final = rec_fn(
+                query[end:], key[end:], value[end:],
+                beta[offset + end:offset + count], decay_g[offset + end:offset + count],
+                s_mid, scale, out_dtype)
+            core_rows[offset:offset + end] = core_pre
+            core_rows[offset + end:offset + count] = core_suf
         else:
-            core, final = self._chunked_recurrent(
+            core, final = rec_fn(
                 query, key, value, beta[offset:offset + count],
-                decay_g[offset:offset + count], s0,
-                spec.key_head_dim ** -0.5, out_dtype)
-        core_rows[offset:offset + count] = core
+                decay_g[offset:offset + count], s0, scale, out_dtype)
+            core_rows[offset:offset + count] = core
+            if internal is not None and internal[1] == count and internal[0] > 0:
+                recurrent_state[internal[0]].copy_(final.to(recurrent_state.dtype))
         if slot > 0:
             conv_state[slot].copy_(new_hist)
             recurrent_state[slot].copy_(final.to(recurrent_state.dtype))

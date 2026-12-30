@@ -276,6 +276,12 @@ def batched_mla_attention_dynamic_decode(q_all, gain, content_key_weight, value_
     captured page-table width. Returns [rows, heads, v_dim] bf16 with padding
     rows (kv_seqlens == 0) exactly zero.
     """
+    if q_all.dtype == torch.bfloat16 and pages_flat.size(0) % page_size == 0:
+        pages_3d = pages_flat.view(-1, page_size, pages_flat.size(-1))
+        scales_3d = scales_flat.view(-1, page_size, heads)
+        return batched_mla_attention_cube_decode(
+            q_all, gain, content_key_weight, value_weight_t, blocks, pages_3d, scales_3d, kv_seqlens,
+            scale_factor, rank, qk_dim, v_dim, heads, dtype, page_size=page_size)
     rows = q_all.shape[0]
     d = rank + q_all.shape[-1] - qk_dim
     q_scaled = q_all[:, :, :qk_dim] * gain
@@ -389,3 +395,256 @@ def batched_mla_attention_headinner(q_all, gain, content_key_weight, value_weigh
     latent = part.sum(dim=2).to(dtype)
     out = torch.matmul(latent.transpose(0, 1), value_weight_t).transpose(0, 1)
     return out
+
+
+@triton.jit
+def _mla_write_kv_decode_kernel(records, gains, blocks, positions, lengths, pages, scales,
+                                stride_b, page_size, D: tl.constexpr, H: tl.constexpr,
+                                BLOCK_D: tl.constexpr, BLOCK_H: tl.constexpr):
+    b = tl.program_id(0)
+    if tl.load(lengths + b) <= 0:
+        return
+    pos = tl.load(positions + b)
+    col = pos // page_size
+    page = tl.load(blocks + b * stride_b + col).to(tl.int64)
+    slot = page * page_size + (pos - col * page_size)
+    d = tl.arange(0, BLOCK_D)
+    h = tl.arange(0, BLOCK_H)
+    record = tl.load(records + b * D + d, mask=d < D, other=0.)
+    gain = tl.load(gains + b * H + h, mask=h < H, other=0.)
+    tl.store(pages + slot * D + d, record, mask=d < D)
+    tl.store(scales + slot * H + h, gain, mask=h < H)
+
+
+def write_kv_decode_masked(record_all, scale_new, blocks, positions, kv_seqlens, pages_flat, scales_flat, page_size):
+    batch, width = record_all.shape
+    heads = scale_new.size(1)
+    _mla_write_kv_decode_kernel[(batch,)](
+        record_all, scale_new, blocks, positions, kv_seqlens, pages_flat, scales_flat, blocks.stride(0), page_size,
+        width, heads, triton.next_power_of_2(width), triton.next_power_of_2(heads))
+
+
+@triton.jit
+def _mla_gather_pages_split_kernel(
+    table_ptr, pages_ptr, scales_ptr, lengths_ptr, keys_ptr, pos_ptr, sc_ptr,
+    stride_tbl_b, stride_tbl_p, stride_pg_p, stride_pg_t, stride_sc_p, stride_sc_t,
+    width, start_tok,
+    PAGE_SIZE: tl.constexpr, RANK: tl.constexpr, POS_DIM: tl.constexpr, HEADS: tl.constexpr,
+    BLOCK_T: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_P: tl.constexpr, BLOCK_H: tl.constexpr,
+):
+    b = tl.program_id(0)
+    p_idx = tl.program_id(1)
+    kv_len = tl.load(lengths_ptr + b)
+    base_tok = start_tok + p_idx * PAGE_SIZE
+    out_tok_base = p_idx * PAGE_SIZE
+    offs_p = tl.arange(0, BLOCK_P)
+    mask_p = offs_p < POS_DIM
+    if base_tok >= kv_len:
+        zero_r = tl.zeros((BLOCK_T, BLOCK_R), dtype=tl.bfloat16)
+        zero_p = tl.zeros((BLOCK_T, BLOCK_P), dtype=tl.bfloat16)
+        for t0 in range(0, PAGE_SIZE, BLOCK_T):
+            offs_t = t0 + tl.arange(0, BLOCK_T)
+            in_page = offs_t < PAGE_SIZE
+            w_idx = b * width + out_tok_base + offs_t
+            for r0 in range(0, RANK, BLOCK_R):
+                offs_r = r0 + tl.arange(0, BLOCK_R)
+                tl.store(keys_ptr + w_idx[:, None] * RANK + offs_r[None, :],
+                         zero_r, mask=in_page[:, None] & (offs_r[None, :] < RANK))
+            tl.store(pos_ptr + w_idx[:, None] * POS_DIM + offs_p[None, :],
+                     zero_p, mask=in_page[:, None] & mask_p[None, :])
+        return
+    page_id = tl.load(table_ptr + b * stride_tbl_b + p_idx * stride_tbl_p).to(tl.int64)
+    pg_base = pages_ptr + page_id * stride_pg_p
+    sc_in_base = scales_ptr + page_id * stride_sc_p
+    offs_h = tl.arange(0, BLOCK_H)
+    mask_h = offs_h < HEADS
+    for t0 in range(0, PAGE_SIZE, BLOCK_T):
+        offs_t = t0 + tl.arange(0, BLOCK_T)
+        in_page = offs_t < PAGE_SIZE
+        valid_t = in_page & (base_tok + offs_t < kv_len)
+        w_idx = b * width + out_tok_base + offs_t
+        for r0 in range(0, RANK, BLOCK_R):
+            offs_r = r0 + tl.arange(0, BLOCK_R)
+            mask_r = offs_r < RANK
+            k_tile = tl.load(pg_base + offs_t[:, None] * stride_pg_t + offs_r[None, :],
+                             mask=valid_t[:, None] & mask_r[None, :], other=0.0)
+            tl.store(keys_ptr + w_idx[:, None] * RANK + offs_r[None, :],
+                     k_tile, mask=in_page[:, None] & mask_r[None, :])
+        p_tile = tl.load(pg_base + offs_t[:, None] * stride_pg_t + RANK + offs_p[None, :],
+                         mask=valid_t[:, None] & mask_p[None, :], other=0.0)
+        tl.store(pos_ptr + w_idx[:, None] * POS_DIM + offs_p[None, :],
+                 p_tile, mask=in_page[:, None] & mask_p[None, :])
+        sc_tile = tl.load(sc_in_base + offs_t[:, None] * stride_sc_t + offs_h[None, :],
+                          mask=valid_t[:, None] & mask_h[None, :], other=0.0)
+        tl.store(sc_ptr + b * (HEADS * width) + offs_h[:, None] * width + (out_tok_base + offs_t[None, :]),
+                 tl.trans(sc_tile), mask=mask_h[:, None] & in_page[None, :])
+
+
+@triton.jit
+def _mla_scores(lat, pos, sc, idx, sc_idx, valid, scale):
+    x = tl.load(lat + idx, mask=valid, other=0.)
+    y = tl.load(pos + idx, mask=valid, other=0.)
+    g = tl.load(sc + sc_idx, mask=valid, other=0.)
+    return tl.where(valid, (x * g + y) * scale, -float('inf'))
+
+
+@triton.jit
+def _split_prob(hi, lo, hi_idx, lo_idx, mask, p):
+    high = p.to(tl.bfloat16)
+    tl.store(hi + hi_idx, high, mask=mask)
+    tl.store(lo + lo_idx, (p - high.to(tl.float32)).to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
+def _decode_exp(lat, pos, sc, lengths, scale, start, W: tl.constexpr, H: tl.constexpr, BLOCK_L: tl.constexpr):
+    row = tl.program_id(0)
+    length = tl.load(lengths + row // H)
+    col = tl.arange(0, BLOCK_L)
+    idx = row * W + col
+    valid = (col < W) & (start + col < length)
+    scores = _mla_scores(lat, pos, sc, idx, idx, valid, scale)
+    peak = tl.max(scores, 0)
+    safe = tl.where(start < length, peak, 0.)
+    p = tl.where(valid, tl.exp(scores - safe), 0.)
+    return p, peak, tl.sum(p, 0)
+
+
+@triton.jit
+def _mla_contig_score_softmax_split_kernel(lat, pos, sc, lengths, p_hilo, scale,
+                                           W: tl.constexpr, H: tl.constexpr, BLOCK_L: tl.constexpr):
+    row = tl.program_id(0)
+    p, _, mass = _decode_exp(lat, pos, sc, lengths, scale, 0, W, H, BLOCK_L)
+    col = tl.arange(0, BLOCK_L)
+    prob = p * tl.where(mass > 0., 1. / mass, 0.)
+    hi_base = ((row // H) * (2 * H) + (row % H)) * W
+    _split_prob(p_hilo, p_hilo, hi_base + col, hi_base + H * W + col, col < W, prob)
+
+
+@triton.jit
+def _mla_chunk_score_exp_split_kernel(lat, pos, sc, lengths, peaks, masses, p_hilo, scale, start,
+                                      W: tl.constexpr, H: tl.constexpr, BLOCK_L: tl.constexpr):
+    row = tl.program_id(0)
+    p, peak, mass = _decode_exp(lat, pos, sc, lengths, scale, start, W, H, BLOCK_L)
+    tl.store(peaks + row, peak)
+    tl.store(masses + row, mass)
+    col = tl.arange(0, BLOCK_L)
+    hi_base = ((row // H) * (2 * H) + (row % H)) * W
+    _split_prob(p_hilo, p_hilo, hi_base + col, hi_base + H * W + col, col < W, p)
+
+
+def _absorb(q, gain, key_weight, qk_dim):
+    # Preserve both BF16 rounding boundaries before accumulating scores in FP32.
+    scaled = (q[:, :, :qk_dim] * gain).to(q.dtype)
+    latent = torch.bmm(scaled.transpose(0, 1), key_weight).transpose(0, 1)
+    return latent.contiguous(), q[:, :, qk_dim:].contiguous()
+
+
+def batched_mla_attention_cube_decode(q_all, gain, content_key_weight, value_weight_t, blocks, pages_3d,
+                                      scales_3d, kv_seqlens, scale_factor, rank, qk_dim, v_dim, heads, dtype,
+                                      *, page_size):
+    qa, qp = _absorb(q_all, gain, content_key_weight, qk_dim)
+    batch, n_pages = blocks.shape
+    pos_dim = pages_3d.size(-1) - rank
+    chunk_pages = max(1, 2048 // page_size)
+    grid = (batch * heads,)
+    block_r = min(512, max(16, triton.next_power_of_2(rank)))
+    block_p = max(16, triton.next_power_of_2(pos_dim))
+    block_h = max(16, triton.next_power_of_2(heads))
+    for pg0 in range(0, n_pages, chunk_pages):
+        table = blocks[:, pg0:pg0 + chunk_pages]
+        chunk_p = table.size(1)
+        width = chunk_p * page_size
+        keys = pages_3d.new_empty((batch, width, rank))
+        pos_k = pages_3d.new_empty((batch, width, pos_dim))
+        sc = scales_3d.new_empty((batch, heads, width), dtype=torch.float32)
+        _mla_gather_pages_split_kernel[(batch, chunk_p)](
+            table, pages_3d, scales_3d, kv_seqlens, keys, pos_k, sc,
+            table.stride(0), table.stride(1),
+            pages_3d.stride(0), pages_3d.stride(1),
+            scales_3d.stride(0), scales_3d.stride(1),
+            width, pg0 * page_size,
+            page_size, rank, pos_dim, heads,
+            16, block_r, block_p, block_h)
+        lat = torch.bmm(qa, keys.transpose(1, 2), out_dtype=torch.float32)
+        pos = torch.bmm(qp, pos_k.transpose(1, 2), out_dtype=torch.float32)
+        p_hilo = torch.empty((batch, 2 * heads, width), device=lat.device, dtype=torch.bfloat16)
+        block = min(2048, triton.next_power_of_2(max(64, width)))
+        if n_pages <= chunk_pages:
+            _mla_contig_score_softmax_split_kernel[grid](
+                lat, pos, sc, kv_seqlens, p_hilo, scale_factor, width, heads, block)
+        else:
+            peak = lat.new_empty((batch, heads))
+            mass = torch.empty_like(peak)
+            _mla_chunk_score_exp_split_kernel[grid](
+                lat, pos, sc, kv_seqlens, peak, mass, p_hilo, scale_factor, pg0 * page_size, width, heads, block)
+        pv = torch.bmm(p_hilo, keys, out_dtype=torch.float32)
+        part = pv[:, :heads] + pv[:, heads:]
+        if n_pages <= chunk_pages:
+            result = part
+            break
+        if pg0 == 0:
+            maximum, total, result = peak, mass, part
+        else:
+            # An empty tile has peak -inf. Avoid -inf - (-inf) for a padded row.
+            merged = torch.maximum(maximum, peak)
+            safe = torch.where(merged > -1e29, merged, 0.)
+            left, right = (maximum - safe).exp(), (peak - safe).exp()
+            total = total * left + mass * right
+            result = result * left.unsqueeze(-1) + part * right.unsqueeze(-1)
+            maximum = merged
+    if n_pages > chunk_pages:
+        result = result * torch.where(total > 0., total.reciprocal(), 0.).unsqueeze(-1)
+    out = torch.bmm(result.to(dtype).transpose(0, 1), value_weight_t).transpose(0, 1)
+    return torch.where(kv_seqlens[:, None, None] > 0, out, 0.)
+
+
+@triton.jit
+def _mla_prefill_causal_softmax_split_kernel(lat, pos, sc, hi, lo, scale, base, width, stride,
+                                             H: tl.constexpr, BLOCK_W: tl.constexpr):
+    row = tl.program_id(0)
+    limit = base + row // H
+    offset = row * width
+    sc_offset = (row % H) * stride
+    peak = -float('inf')
+    mass = 0.
+    # Each query can see at least its own token in the first pass.
+    for start in range(0, width, BLOCK_W):
+        col = start + tl.arange(0, BLOCK_W)
+        valid = (col < width) & (col <= limit)
+        scores = _mla_scores(lat, pos, sc, offset + col, sc_offset + col, valid, scale)
+        new_peak = tl.maximum(peak, tl.max(scores, 0))
+        safe_peak = tl.where(new_peak > -1e29, new_peak, 0.)
+        alpha = tl.where(peak > -1e29, tl.exp(peak - safe_peak), 0.)
+        mass = mass * alpha + tl.sum(tl.where(valid, tl.exp(scores - safe_peak), 0.), 0)
+        peak = new_peak
+    safe_peak = tl.where(peak > -1e29, peak, 0.)
+    inv = tl.where(mass > 0., 1. / mass, 0.)
+    for start in range(0, width, BLOCK_W):
+        col = start + tl.arange(0, BLOCK_W)
+        valid = (col < width) & (col <= limit)
+        scores = _mla_scores(lat, pos, sc, offset + col, sc_offset + col, valid, scale)
+        _split_prob(hi, lo, offset + col, offset + col, col < width,
+                    tl.where(valid, tl.exp(scores - safe_peak) * inv, 0.))
+
+
+def prefill_mla_attention_cube(q, history, records, scales, gain, key_weight, value_weight, rank, qk_dim,
+                               scale_factor, bt_max=256):
+    count, heads = q.shape[:2]
+    qa, qp = _absorb(q, gain, key_weight, qk_dim)
+    keys = records[:, :rank].contiguous()
+    positions = records[:, rank:].contiguous()
+    sc = scales.float().T.contiguous()
+    result = torch.empty_like(qa)
+    for start in range(0, count, bt_max):
+        end = min(count, start + bt_max)
+        rows = (end - start) * heads
+        width = history + end
+        lat = torch.mm(qa[start:end].view(rows, rank), keys[:width].T, out_dtype=torch.float32)
+        pos = torch.mm(qp[start:end].view(rows, -1), positions[:width].T, out_dtype=torch.float32)
+        p_hilo = torch.empty((2 * rows, width), device=lat.device, dtype=torch.bfloat16)
+        _mla_prefill_causal_softmax_split_kernel[(rows,)](
+            lat, pos, sc, p_hilo[:rows], p_hilo[rows:], scale_factor, history + start, width, sc.stride(0), heads, 1024)
+        pv = torch.mm(p_hilo, keys[:width], out_dtype=torch.float32)
+        part = pv[:rows] + pv[rows:]
+        result[start:end] = part.view(-1, heads, rank).to(q.dtype)
+    return torch.bmm(result.transpose(0, 1), value_weight).transpose(0, 1)

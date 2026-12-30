@@ -34,7 +34,7 @@ def gdn_decode_batched_state_kernel(
     r = tl.program_id(0)
     qh = tl.program_id(1)
     r64 = r.to(tl.int64)
-    slot = tl.load(idx_ptr + r)
+    slot = tl.maximum(tl.load(idx_ptr + r), 0)
     slot64 = slot.to(tl.int64)
     valid = slot != 0
     ar_k = tl.arange(0, K)
@@ -201,3 +201,30 @@ def gdn_decode_batched_state_update(recurrent_state: torch.Tensor,
         float(query_scale), float(eps),
         H=h, V=v, K=k, NK=nk, RATIO=nv // nk, C=channels, BV=bv,
         num_warps=num_warps)
+
+
+@triton.jit
+def _gdn_finish_norm_gate_kernel(core, z, gain, out, eps, n, z_stride, H: tl.constexpr, V: tl.constexpr,
+                                 BLOCK_R: tl.constexpr):
+    r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    v = tl.arange(0, V)
+    offsets = r[:, None] * V + v[None, :]
+    mask = r[:, None] < n
+    c = tl.load(core + offsets, mask=mask, other=0.).to(tl.float32)
+    # z is a strided slice of the packed projection.
+    z_base = (r // H) * z_stride + (r % H) * V
+    gate = tl.load(z + z_base[:, None] + v[None, :], mask=mask, other=0.).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(c * c, axis=1) / V + eps)
+    g = tl.load(gain + v)
+    norm = (c * inv[:, None] * g[None, :]).to(tl.bfloat16).to(tl.float32)
+    tl.store(out + offsets, (norm * (gate * tl.sigmoid(gate))).to(tl.bfloat16), mask=mask)
+
+
+def gdn_finish_norm_gate(core, z, gain, eps):
+    tokens, heads, width = core.shape
+    rows = tokens * heads
+    tile = 32 if rows >= 1024 else 8
+    out = torch.empty_like(core)
+    _gdn_finish_norm_gate_kernel[(triton.cdiv(rows, tile),)](
+        core, z, gain, out, eps, rows, z.stride(0), heads, width, tile)
+    return out

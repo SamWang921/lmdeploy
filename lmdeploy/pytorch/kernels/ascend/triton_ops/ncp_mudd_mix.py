@@ -100,3 +100,144 @@ def fused_mudd_mix(normed: list[torch.Tensor], probs: torch.Tensor) -> torch.Ten
         num_warps=4,
     )
     return out
+
+
+@triton.jit
+def _mudd_accumulate(s0, s1, s2, s3, s4, s5, src_gain, probs, row, src_row, eps,
+                     K: tl.constexpr, R: tl.constexpr, D: tl.constexpr):
+    d = tl.arange(0, D)
+    gain = tl.load(src_gain + d)
+    a = tl.zeros((D,), tl.float32)
+    b = tl.zeros((D,), tl.float32)
+    c = tl.zeros((D,), tl.float32)
+    e = tl.zeros((D,), tl.float32)
+    base = src_row * D + d
+    p_row = row * R * K
+
+    x = tl.load(s0 + base).to(tl.float32)
+    n = x * tl.rsqrt(tl.sum(x * x, 0) / D + eps) * gain
+    a = a + n * tl.load(probs + p_row + 0)
+    if R == 4:
+        b = b + n * tl.load(probs + p_row + K + 0)
+        c = c + n * tl.load(probs + p_row + 2 * K + 0)
+        e = e + n * tl.load(probs + p_row + 3 * K + 0)
+
+    x = tl.load(s1 + base).to(tl.float32)
+    n = x * tl.rsqrt(tl.sum(x * x, 0) / D + eps) * gain
+    a = a + n * tl.load(probs + p_row + 1)
+    if R == 4:
+        b = b + n * tl.load(probs + p_row + K + 1)
+        c = c + n * tl.load(probs + p_row + 2 * K + 1)
+        e = e + n * tl.load(probs + p_row + 3 * K + 1)
+
+    if K > 2:
+        x = tl.load(s2 + base).to(tl.float32)
+        n = x * tl.rsqrt(tl.sum(x * x, 0) / D + eps) * gain
+        a = a + n * tl.load(probs + p_row + 2)
+        if R == 4:
+            b = b + n * tl.load(probs + p_row + K + 2)
+            c = c + n * tl.load(probs + p_row + 2 * K + 2)
+            e = e + n * tl.load(probs + p_row + 3 * K + 2)
+
+    if K > 3:
+        x = tl.load(s3 + base).to(tl.float32)
+        n = x * tl.rsqrt(tl.sum(x * x, 0) / D + eps) * gain
+        a = a + n * tl.load(probs + p_row + 3)
+        if R == 4:
+            b = b + n * tl.load(probs + p_row + K + 3)
+            c = c + n * tl.load(probs + p_row + 2 * K + 3)
+            e = e + n * tl.load(probs + p_row + 3 * K + 3)
+
+    if K > 4:
+        x = tl.load(s4 + base).to(tl.float32)
+        n = x * tl.rsqrt(tl.sum(x * x, 0) / D + eps) * gain
+        a = a + n * tl.load(probs + p_row + 4)
+        if R == 4:
+            b = b + n * tl.load(probs + p_row + K + 4)
+            c = c + n * tl.load(probs + p_row + 2 * K + 4)
+            e = e + n * tl.load(probs + p_row + 3 * K + 4)
+
+    if K > 5:
+        x = tl.load(s5 + base).to(tl.float32)
+        n = x * tl.rsqrt(tl.sum(x * x, 0) / D + eps) * gain
+        a = a + n * tl.load(probs + p_row + 5)
+        if R == 4:
+            b = b + n * tl.load(probs + p_row + K + 5)
+            c = c + n * tl.load(probs + p_row + 2 * K + 5)
+            e = e + n * tl.load(probs + p_row + 3 * K + 5)
+
+    return a, b, c, e, x
+
+
+@triton.jit
+def _self_mudd_fused_kernel(s0, s1, s2, s3, s4, s5, src_gain, probs, post, out, rows, eps,
+                            K: tl.constexpr, R: tl.constexpr, D: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, D)
+    m0, m1, m2, m3, x = _mudd_accumulate(s0, s1, s2, s3, s4, s5, src_gain, probs, t, t, eps, K, R, D)
+    inv0 = tl.rsqrt(tl.sum(m0 * m0, 0) / D + eps)
+    # Only the numerator is rounded for four-source self routing.
+    mp0 = m0.to(tl.bfloat16).to(tl.float32) if K == 4 else m0
+    tl.store(out + t * D + d, (x + (mp0 * inv0) * tl.load(post + d)).to(tl.bfloat16))
+    if R == 4:
+        inv1 = tl.rsqrt(tl.sum(m1 * m1, 0) / D + eps)
+        mp1 = m1.to(tl.bfloat16).to(tl.float32) if K == 4 else m1
+        tl.store(out + (rows + t) * D + d, (x + (mp1 * inv1) * tl.load(post + D + d)).to(tl.bfloat16))
+        inv2 = tl.rsqrt(tl.sum(m2 * m2, 0) / D + eps)
+        mp2 = m2.to(tl.bfloat16).to(tl.float32) if K == 4 else m2
+        tl.store(out + (2 * rows + t) * D + d, (x + (mp2 * inv2) * tl.load(post + 2 * D + d)).to(tl.bfloat16))
+        inv3 = tl.rsqrt(tl.sum(m3 * m3, 0) / D + eps)
+        mp3 = m3.to(tl.bfloat16).to(tl.float32) if K == 4 else m3
+        tl.store(out + (3 * rows + t) * D + d, (x + (mp3 * inv3) * tl.load(post + 3 * D + d)).to(tl.bfloat16))
+
+
+@triton.jit
+def _cross_mudd_fused_kernel(s0, s1, s2, s3, s4, s5, src_gain, probs, post, gate, src_rows,
+                             b0, b1, b2, b3, out, rows, eps,
+                             K: tl.constexpr, D: tl.constexpr, HAS_SRC_ROWS: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, D)
+    src = tl.load(src_rows + t).to(tl.int64) if HAS_SRC_ROWS else t
+    m0, m1, m2, m3, _ = _mudd_accumulate(s0, s1, s2, s3, s4, s5, src_gain, probs, t, src, eps, K, 4, D)
+    off = t * D + d
+    inv0 = tl.rsqrt(tl.sum(m0 * m0, 0) / D + eps)
+    y0 = tl.load(b0 + off).to(tl.float32) + tl.load(gate + 0) * ((m0 * inv0) * tl.load(post + d))
+    tl.store(out + off, y0.to(tl.bfloat16))
+    inv1 = tl.rsqrt(tl.sum(m1 * m1, 0) / D + eps)
+    y1 = tl.load(b1 + off).to(tl.float32) + tl.load(gate + 1) * ((m1 * inv1) * tl.load(post + D + d))
+    tl.store(out + (rows + t) * D + d, y1.to(tl.bfloat16))
+    inv2 = tl.rsqrt(tl.sum(m2 * m2, 0) / D + eps)
+    y2 = tl.load(b2 + off).to(tl.float32) + tl.load(gate + 2) * ((m2 * inv2) * tl.load(post + 2 * D + d))
+    tl.store(out + (2 * rows + t) * D + d, y2.to(tl.bfloat16))
+    inv3 = tl.rsqrt(tl.sum(m3 * m3, 0) / D + eps)
+    y3 = tl.load(b3 + off).to(tl.float32) + tl.load(gate + 3) * ((m3 * inv3) * tl.load(post + 3 * D + d))
+    tl.store(out + (3 * rows + t) * D + d, y3.to(tl.bfloat16))
+
+
+def _source_args(sources, width):
+    args = [s.reshape(-1, width).contiguous() for s in sources]
+    return args + [args[-1]] * (6 - len(args))
+
+
+def fused_self_mudd(sources, probs, src_gain, post_gain, eps):
+    rows, roles, count = probs.shape
+    current = sources[-1]
+    width = current.size(-1)
+    out = current.new_empty((roles, rows, width))
+    _self_mudd_fused_kernel[(rows,)](
+        *_source_args(sources, width), src_gain.contiguous(), probs.contiguous(), post_gain.contiguous(),
+        out, rows, eps, count, roles, width)
+    streams = tuple(x.view_as(current) for x in out.unbind())
+    return streams * 4 if roles == 1 else streams
+
+
+def fused_cross_mudd(sources, probs, src_gain, post_gain, gate, streams, eps, source_rows=None):
+    rows, _, count = probs.shape
+    width = streams[0].size(-1)
+    bases = [s.reshape(-1, width).contiguous() for s in streams]
+    out = streams[0].new_empty((4, rows, width))
+    _cross_mudd_fused_kernel[(rows,)](
+        *_source_args(sources, width), src_gain.contiguous(), probs.contiguous(), post_gain.contiguous(),
+        gate.contiguous(), source_rows.contiguous() if source_rows is not None else probs, *bases,
+        out, rows, eps, count, width, source_rows is not None)
+    return tuple(x.view_as(s) for x, s in zip(out.unbind(), streams))

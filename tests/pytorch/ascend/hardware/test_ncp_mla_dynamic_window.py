@@ -83,8 +83,9 @@ def test_dynamic_mla_decode_graph_replays_across_sequence_lengths():
     q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens = _inputs(
         rows, heads, rank, qk_dim, pos_dim, v_dim, page_size=page_size, seed=23)
     scale_factor = (qk_dim + pos_dim) ** -0.5
-    args = lambda: (q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens,
-                    scale_factor, rank, qk_dim, v_dim, heads, torch.bfloat16)
+    def args():
+        return (q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens,
+                scale_factor, rank, qk_dim, v_dim, heads, torch.bfloat16)
     # Warm kernel compilation before capture.
     kv_seqlens.copy_(torch.tensor([33, 17, 1, 0], dtype=torch.int32, device='npu'))
     _ = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)

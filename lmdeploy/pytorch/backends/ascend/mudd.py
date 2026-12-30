@@ -3,10 +3,21 @@
 import torch
 
 from ...kernels.ascend.triton_ops.ncp_mudd_epilogue import fused_cross_mudd_epilogue, fused_self_mudd_epilogue
-from ...kernels.ascend.triton_ops.ncp_mudd_mix import MAX_SOURCES, fused_mudd_mix
+from ...kernels.ascend.triton_ops.ncp_mudd_mix import (
+    MAX_SOURCES,
+    fused_cross_mudd,
+    fused_mudd_mix,
+    fused_self_mudd,
+)
 from ..default.mudd import _gain, _inv_rms
 from ..mudd import CrossMuddImpl, MuddStreams, SelfMuddImpl, SelfMuddWeights
 from .norm_fusion import fused_rms_norm, ones, refresh_f32
+
+
+def _can_fuse(x, count, roles):
+    width = x.size(-1)
+    return (x.device.type == 'npu' and x.dtype == torch.bfloat16 and 2 <= count <= 6
+            and roles in (1, 4) and 0 < width <= 4096 and width & (width - 1) == 0)
 
 
 def _mix(normed, probs):
@@ -82,6 +93,8 @@ class AscendSelfMuddImpl(SelfMuddImpl):
             probs = probs.to(dtype).float()
 
         sources = (*history, current)
+        if _can_fuse(x, num_sources, compute_streams):
+            return fused_self_mudd(sources, probs, source_gain, post_gain, eps)
         normed = []
         for source in sources:
             source_f = source.reshape(-1, width).float()
@@ -164,6 +177,10 @@ class AscendCrossMuddImpl(CrossMuddImpl):
         static_logits_f = (self._static_logits_f32 if self._static_logits_f32 is not None
                            else weights.static_logits.detach().float())
         probs = torch.softmax(scores.float() + static_logits_f, dim=-1)
+        gate = (self._gate_tanh_f32 if self._gate_tanh_f32 is not None
+                else torch.tanh(weights.gate.detach().float()))
+        if _can_fuse(x, num_sources, 4):
+            return fused_cross_mudd(sources, probs, source_gain, post_gain, gate, streams, eps, source_rows)
 
         normed = []
         for source in sources:
@@ -173,8 +190,6 @@ class AscendCrossMuddImpl(CrossMuddImpl):
             normed.append(fused_rms_norm(source_f, source_gain, eps))
 
         mix = _mix(normed, probs)
-        gate = (self._gate_tanh_f32 if self._gate_tanh_f32 is not None
-                else torch.tanh(weights.gate.detach().float()))
         if len(current) <= 128:
             mixed = fused_rms_norm(mix, ones(width, x.device), eps)
             bases = [stream.reshape(-1, width) for stream in streams]

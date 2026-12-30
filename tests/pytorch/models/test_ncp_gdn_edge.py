@@ -152,3 +152,48 @@ def test_gdn_forward_accepts_fp32_recurrent_and_bf16_conv_state():
     out_decode = impl.forward(q[:1], k[:1], v[:1], weights, state, decode_meta, None)
     assert out_decode.shape == (1, hidden) and torch.isfinite(out_decode.float()).all()
     assert state.recurrent_state.dtype == torch.float32
+
+
+def test_gdn_chunked_prefill_with_interior_checkpoint_matches_default():
+    from lmdeploy.pytorch.backends.default.gated_delta_chunk import DefaultGatedDeltaChunkImpl
+
+    gen = torch.Generator().manual_seed(19)
+    spec = GatedDeltaChunkBuildSpec(1, 2, 4, 4, 4, 1e-6)
+    ascend_impl = gdn.AscendGatedDeltaChunkImpl(spec)
+    default_impl = DefaultGatedDeltaChunkImpl(spec)
+    hidden, tokens = 8, 96
+    channels = 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim
+    weights = GatedDeltaChunkWeights(
+        torch.randn((sum(ascend_impl.split_sizes), hidden), generator=gen).bfloat16() * 0.1,
+        torch.randn((channels, 4), generator=gen).bfloat16() * 0.1,
+        torch.randn((spec.num_value_heads, ), generator=gen).bfloat16() * 0.1,
+        torch.randn((spec.num_value_heads, ), generator=gen).bfloat16() * 0.1,
+        torch.randn((spec.value_head_dim, ), generator=gen).bfloat16() * 0.1,
+        torch.randn((hidden, spec.num_value_heads * spec.value_head_dim), generator=gen).bfloat16() * 0.1,
+        None,
+    )
+    q = torch.randn((tokens, hidden), generator=gen).bfloat16() * 0.1
+    k = torch.randn((tokens, hidden), generator=gen).bfloat16() * 0.1
+    v = torch.randn((tokens, hidden), generator=gen).bfloat16() * 0.1
+
+    for ckpt_end in (64, 17, 2):
+        def _state():
+            return GatedDeltaChunkState(
+                conv_state=torch.zeros((4, channels, 3), dtype=torch.bfloat16),
+                recurrent_state=torch.zeros((4, spec.num_value_heads, spec.value_head_dim, spec.key_head_dim),
+                                            dtype=torch.bfloat16),
+            )
+
+        st_a, st_d = _state(), _state()
+        ckpts = {1: (ckpt_end, 2)}
+        meta_a = ascend_impl.build_metadata((0,), (0, tokens), (1,), torch.device('cpu'), checkpoints=ckpts)
+        meta_d = default_impl.build_metadata((0,), (0, tokens), (1,), torch.device('cpu'), checkpoints=ckpts)
+        out_a = ascend_impl.forward(q, k, v, weights, st_a, meta_a, None)
+        out_d = default_impl.forward(q, k, v, weights, st_d, meta_d, None)
+        torch.testing.assert_close(out_a.float(), out_d.float(), rtol=2e-2, atol=2e-2)
+        assert torch.equal(st_a.conv_state[1], st_d.conv_state[1])
+        assert torch.equal(st_a.conv_state[2], st_d.conv_state[2])
+        torch.testing.assert_close(st_a.recurrent_state[1].float(), st_d.recurrent_state[1].float(),
+                                   rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(st_a.recurrent_state[2].float(), st_d.recurrent_state[2].float(),
+                                   rtol=2e-2, atol=2e-2)

@@ -12,8 +12,11 @@ try:
     from ...kernels.ascend.triton_ops.mla_attention import (
         batched_mla_attention_dynamic_decode,
         batched_mla_attention_headinner,
+        prefill_mla_attention_cube,
+        write_kv_decode_masked,
     )
 except ImportError:
+    prefill_mla_attention_cube = write_kv_decode_masked = None
     batched_mla_attention_dynamic_decode = batched_mla_attention_headinner = None
 
 
@@ -65,14 +68,18 @@ class AscendMLAProjectionImpl(DefaultMLAProjectionImpl):
         scales = scales.view(-1, scales.size(-1))
         if all(n == 1 for n in query_lengths):
             capturing = stream_capturing(q)
-            slots = _flat_slots(blocks, positions[:, None], page_size).flatten()
-            if capturing:
-                # The padded rows point at slot zero. Never publish their projections.
-                live = metadata.kv_seqlens[:, None] > 0
-                records = torch.where(live, records, pages.index_select(0, slots))
-                gains = torch.where(live, gains, scales.index_select(0, slots))
-            pages.index_copy_(0, slots, records)
-            scales.index_copy_(0, slots, gains)
+            if (q.device.type == 'npu' and q.dtype == torch.bfloat16 and write_kv_decode_masked is not None
+                    and pages.is_contiguous() and scales.is_contiguous() and metadata.kv_seqlens is not None):
+                write_kv_decode_masked(records, gains, blocks, positions, metadata.kv_seqlens, pages, scales, page_size)
+            else:
+                slots = _flat_slots(blocks, positions[:, None], page_size).flatten()
+                if capturing:
+                    # The padded rows point at slot zero. Never publish their projections.
+                    live = metadata.kv_seqlens[:, None] > 0
+                    records = torch.where(live, records, pages.index_select(0, slots))
+                    gains = torch.where(live, gains, scales.index_select(0, slots))
+                pages.index_copy_(0, slots, records)
+                scales.index_copy_(0, slots, gains)
             return self._attend_compact_decode(q, weights, content_key_weight, pages, scales, blocks,
                                                metadata.kv_seqlens, page_size, history_lengths, capturing)
 
@@ -98,6 +105,9 @@ class AscendMLAProjectionImpl(DefaultMLAProjectionImpl):
     def _attend_compact_prefill_vectorized(q, history, records, scales, gain, key_weight, value_weight,
                                            rank, qk_dim, scale_factor):
         """Gather each request once and apply the causal mask only to the score matrix."""
+        if q.device.type == 'npu' and q.dtype == torch.bfloat16 and prefill_mla_attention_cube is not None:
+            return prefill_mla_attention_cube(q, history, records, scales, gain, key_weight, value_weight,
+                                              rank, qk_dim, scale_factor)
         count, heads = q.shape[:2]
         q_scaled = q[:, :, :qk_dim] * gain
         absorbed = (q_scaled.transpose(0, 1) @ key_weight).transpose(0, 1).float()
@@ -130,7 +140,11 @@ class AscendMLAProjectionImpl(DefaultMLAProjectionImpl):
         value_weight = self._value_weight_t(weights)
         gain = weights.k_content_norm
         scale = (qk_dim + pos_dim) ** -0.5
-        if capturing and self.supports_dynamic_decode(weights):
+        if ((capturing or q.device.type == 'npu') and q.dtype == torch.bfloat16
+                and self.supports_dynamic_decode(weights)):
+            if not capturing:
+                n_pages = max(1, (max(history_lengths) + page_size) // page_size)
+                blocks = blocks[:, :min(blocks.size(1), n_pages)]
             return batched_mla_attention_dynamic_decode(
                 q, gain, key_weight, value_weight, blocks, pages, scales, lengths,
                 scale, rank, qk_dim, v_dim, heads, q.dtype, page_size=page_size)

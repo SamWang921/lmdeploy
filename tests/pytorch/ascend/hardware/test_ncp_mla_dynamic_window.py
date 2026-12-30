@@ -116,15 +116,17 @@ def test_dynamic_mla_decode_graph_replay_reads_modified_tail_beyond_2048():
     scale_factor = (qk_dim + pos_dim) ** -0.5
     total_kv = 3072
     kv_seqlens.copy_(torch.full((rows,), total_kv, dtype=torch.int32, device='npu'))
-    args = lambda: (q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens,
-                    scale_factor, rank, qk_dim, v_dim, heads, torch.bfloat16)
-    _ = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)
+    def _args():
+        return (q_all, gain, ckw, vwt, blocks, pages_flat, scales_flat, kv_seqlens,
+                scale_factor, rank, qk_dim, v_dim, heads, torch.bfloat16)
+
+    _ = batched_mla_attention_dynamic_decode(*_args(), page_size=page_size)
     graph = torch.npu.NPUGraph()
     side = torch.npu.Stream()
     side.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(side):
         with torch.npu.graph(graph, auto_dispatch_capture=True, stream=side):
-            out_graph = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)
+            out_graph = batched_mla_attention_dynamic_decode(*_args(), page_size=page_size)
     torch.npu.current_stream().wait_stream(side)
     before = out_graph.float().clone()
     torch.npu.synchronize()
@@ -140,5 +142,5 @@ def test_dynamic_mla_decode_graph_replay_reads_modified_tail_beyond_2048():
     torch.npu.current_stream().synchronize()
     after = out_graph.float().clone()
     assert not torch.equal(before, after)
-    expected = batched_mla_attention_dynamic_decode(*args(), page_size=page_size)
+    expected = batched_mla_attention_dynamic_decode(*_args(), page_size=page_size)
     torch.testing.assert_close(after, expected.float(), rtol=1e-2, atol=1e-2)

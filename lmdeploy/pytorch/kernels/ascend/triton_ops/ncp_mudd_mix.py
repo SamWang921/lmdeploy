@@ -241,3 +241,78 @@ def fused_cross_mudd(sources, probs, src_gain, post_gain, gate, streams, eps, so
         gate.contiguous(), source_rows.contiguous() if source_rows is not None else probs, *bases,
         out, rows, eps, count, width, source_rows is not None)
     return tuple(x.view_as(s) for x, s in zip(out.unbind(), streams))
+
+
+@triton.jit
+def _inverse_rms_kernel(x_ptr, out_ptr, eps, D: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, D)
+    x = tl.load(x_ptr + r * D + d).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, 0) / D + eps)
+    tl.store(out_ptr + r, inv.to(tl.bfloat16))
+
+
+@triton.jit
+def _cross_router_norm_kernel(x_ptr, inv_ptr, gain_ptr, out_ptr, D: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    d = tl.arange(0, D)
+    off = r * D + d
+    x = tl.load(x_ptr + off).to(tl.float32)
+    inv = tl.load(inv_ptr + r).to(tl.float32)
+    g = tl.load(gain_ptr + d).to(tl.float32)
+    tl.store(out_ptr + off, ((x * inv) * g).to(tl.bfloat16))
+
+
+@triton.jit
+def _mudd_router_tail_kernel(hidden_ptr, w2_ptr, static_ptr, probs_ptr,
+                             R: tl.constexpr, K: tl.constexpr, W: tl.constexpr,
+                             ROUND_PROB_BF16: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64)
+    col = tl.arange(0, 32)
+    mask_w = col < W
+    h = tl.load(hidden_ptr + r * W + col, mask=mask_w, other=0.0).to(tl.float32)
+    act = ((h * 0.5) * (tl.math.erf(h * 0.7071067811865476) + 1.0)).to(tl.bfloat16).to(tl.float32)
+    kk = tl.arange(0, 8)
+    mask_k = kk < K
+    for role in tl.static_range(R):
+        w_row = role * K + kk
+        w2 = tl.load(w2_ptr + w_row[:, None] * W + col[None, :],
+                     mask=mask_k[:, None] & mask_w[None, :], other=0.0).to(tl.float32)
+        sc = tl.sum(w2 * act[None, :], axis=1).to(tl.bfloat16).to(tl.float32)
+        st = tl.load(static_ptr + role * K + kk, mask=mask_k, other=0.0).to(tl.float32)
+        lg = tl.where(mask_k, sc + st, -float('inf'))
+        pk = tl.max(lg, 0)
+        ex = tl.where(mask_k, tl.exp(lg - pk), 0.0)
+        pr = ex / tl.sum(ex, 0)
+        if ROUND_PROB_BF16:
+            pr = pr.to(tl.bfloat16).to(tl.float32)
+        tl.store(probs_ptr + (r * R + role) * K + kk, pr, mask=mask_k)
+
+
+def fused_inverse_rms(rows: torch.Tensor, eps: float) -> torch.Tensor:
+    width = rows.size(-1)
+    n = rows.numel() // width
+    out = rows.new_empty((n, 1))
+    if n > 0:
+        _inverse_rms_kernel[(n,)](rows.reshape(n, width).contiguous(), out, eps, width)
+    return out.view(*rows.shape[:-1], 1)
+
+
+def fused_cross_router_norm(x: torch.Tensor, reciprocal: torch.Tensor, gain: torch.Tensor) -> torch.Tensor:
+    rows, width = x.shape
+    out = torch.empty_like(x)
+    if rows > 0:
+        _cross_router_norm_kernel[(rows,)](x.contiguous(), reciprocal.reshape(rows).contiguous(),
+                                           gain.contiguous(), out, width)
+    return out
+
+
+def fused_mudd_router_tail(hidden: torch.Tensor, w2: torch.Tensor, static: torch.Tensor,
+                           roles: int, sources: int, round_prob_bf16: bool = False) -> torch.Tensor:
+    rows, width = hidden.shape
+    probs = torch.empty((rows, roles, sources), dtype=torch.float32, device=hidden.device)
+    if rows > 0:
+        _mudd_router_tail_kernel[(rows,)](
+            hidden.contiguous(), w2.contiguous(), static.contiguous(), probs,
+            roles, sources, width, round_prob_bf16)
+    return probs

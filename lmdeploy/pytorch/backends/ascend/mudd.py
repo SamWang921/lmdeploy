@@ -1,7 +1,6 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Ascend NCP depth routing with fused source and residual updates."""
 import torch
-from torch.nn import functional as F
 
 from ...kernels.ascend.triton_ops.ncp_mudd_epilogue import fused_cross_mudd_epilogue, fused_self_mudd_epilogue
 from ...kernels.ascend.triton_ops.ncp_mudd_mix import (
@@ -81,20 +80,21 @@ class AscendSelfMuddImpl(SelfMuddImpl):
                      else _gain(weights.post_gain, weights.post_norm).float().reshape(compute_streams, width))
         static_f = (self._static_f32 if self._static_f32 is not None
                     else weights.static_weight.detach().float())
+        router_w1_f = (self._router_w1_f32 if self._router_w1_f32 is not None
+                       else weights.router_w1.detach().float())
         router_w2_f = (self._router_w2_f32 if self._router_w2_f32 is not None
                        else weights.router_w2.detach().float())
 
-        if _can_fuse(x, num_sources, compute_streams) and compute_streams * num_sources <= 32:
+        if (_can_fuse(x, num_sources, compute_streams) and router_w1_f.shape[0] <= 32
+                and compute_streams * num_sources <= 32):
             norm = fused_normalize_streams((x,), router_gain, eps)[0]
-            hidden = F.linear(norm, weights.router_w1)
+            hidden = (norm.float() @ router_w1_f.t()).to(dtype)
             probs = fused_mudd_router_tail(hidden, router_w2_f, static_f, compute_streams, num_sources,
                                            round_prob_bf16=num_sources == 2)
             return fused_self_mudd((*history, current), probs, source_gain, post_gain, eps)
 
         x_f = x.float()
         norm = fused_rms_norm(x_f, router_gain, eps).to(dtype)
-        router_w1_f = (self._router_w1_f32 if self._router_w1_f32 is not None
-                       else weights.router_w1.detach().float())
         hidden = (norm.float() @ router_w1_f.t()).to(dtype)
         hidden = torch.ops.npu.npu_gelu(hidden.float(), approximate='none').to(dtype)
         scores = (hidden.float() @ router_w2_f.transpose(-1, -2)).to(dtype).view(-1, compute_streams,
@@ -180,21 +180,21 @@ class AscendCrossMuddImpl(CrossMuddImpl):
         post_gain = (self._post_gain_f32 if self._post_gain_f32 is not None
                      else _gain(weights.post_gain, weights.post_norm).float().reshape(4, width))
 
+        router_w1_f = (self._router_w1_f32 if self._router_w1_f32 is not None
+                       else weights.router_w1.detach().float())
         router_w2_f = (self._router_w2_f32 if self._router_w2_f32 is not None
                        else weights.router_w2.detach().float())
         static_logits_f = (self._static_logits_f32 if self._static_logits_f32 is not None
                            else weights.static_logits.detach().float())
         gate = (self._gate_tanh_f32 if self._gate_tanh_f32 is not None
                 else torch.tanh(weights.gate.detach().float()))
-        if _can_fuse(x, num_sources, 4) and 4 * num_sources <= 32:
+        if _can_fuse(x, num_sources, 4) and router_w1_f.shape[0] <= 32 and 4 * num_sources <= 32:
             norm = fused_cross_router_norm(x, reciprocal, router_gain)
-            hidden = F.linear(norm, weights.router_w1)
+            hidden = (norm.float() @ router_w1_f.t()).to(dtype)
             probs = fused_mudd_router_tail(hidden, router_w2_f, static_logits_f, 4, num_sources, False)
             return fused_cross_mudd(sources, probs, source_gain, post_gain, gate, streams, eps, source_rows)
 
         norm = ((x.float() * reciprocal.float()) * router_gain).to(dtype)
-        router_w1_f = (self._router_w1_f32 if self._router_w1_f32 is not None
-                       else weights.router_w1.detach().float())
         hidden = (norm.float() @ router_w1_f.t()).to(dtype)
         hidden = torch.ops.npu.npu_gelu(hidden.float(), approximate='none').to(dtype)
         scores = (hidden.float() @ router_w2_f.transpose(-1, -2)).to(dtype).view(-1, 4, num_sources)

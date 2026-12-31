@@ -5,6 +5,8 @@ from functools import cache
 import torch
 from torch.nn import functional as F
 
+from lmdeploy.pytorch import envs as _envs
+
 from ..default.gated_delta_chunk import DefaultGatedDeltaChunkImpl, _neg_exp_a_log, _unit_l2
 from .graph_utils import stream_capturing
 from .norm_fusion import fused_rms_norm, refresh_f32
@@ -26,8 +28,9 @@ except ImportError:
 
 
 def _fla_npu_supported(query, key, value, out_dtype):
-    return (_fla_chunk_fwd is not None and query.device.type == 'npu' and out_dtype == torch.bfloat16
-            and key.shape[-1] in (64, 128) and query.shape[-2:] == key.shape[-2:] == value.shape[-2:])
+    return (_fla_chunk_fwd is not None and _envs.ncp_gdn_fla_npu and query.device.type == 'npu'
+            and out_dtype == torch.bfloat16 and key.shape[-1] in (64, 128)
+            and query.shape[-2:] == key.shape[-2:] == value.shape[-2:])
 
 
 @cache

@@ -286,6 +286,7 @@ _NCP_ENVS = {
     'ncp_mla_dyn_window': (env_to_bool, True),
     'ncp_graph_window': (env_to_int, 2048),
     'ncp_graph_debug': (env_to_bool, False),
+    'ncp_gdn_fla_npu': (env_to_bool, True),
 }
 
 

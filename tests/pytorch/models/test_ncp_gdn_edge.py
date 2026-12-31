@@ -1,7 +1,10 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """GDN edge-case regressions: skew guard, cache refresh and state isolation."""
+import importlib
+import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from lmdeploy.pytorch.backends.ascend import gated_delta_chunk as gdn
@@ -25,14 +28,55 @@ def test_gdn_prefill_skew_batch_guard():
 
 
 def test_gdn_fla_npu_geometry_and_dtype_guard(monkeypatch):
+    monkeypatch.delenv('NCP_GDN_FLA_NPU', raising=False)
     monkeypatch.setattr(gdn, '_fla_chunk_fwd', object())
     q = SimpleNamespace(shape=(4, 2, 128), device=torch.device('cpu'))
     assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
     q.device = SimpleNamespace(type='npu')
     assert gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    monkeypatch.setenv('NCP_GDN_FLA_NPU', '0')
+    assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    monkeypatch.setenv('NCP_GDN_FLA_NPU', '1')
+    assert gdn._fla_npu_supported(q, q, q, torch.bfloat16)
     assert not gdn._fla_npu_supported(q, q, q, torch.float32)
     q.shape = (4, 2, 4)
     assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+
+
+def test_kernels_cuda_import_without_tl_extra_cuda(monkeypatch):
+    tl = pytest.importorskip('triton.language')
+    prefix = 'lmdeploy.pytorch.kernels.cuda'
+    saved = {k: v for k, v in sys.modules.items() if k == prefix or k.startswith(f'{prefix}.')}
+    for key in list(saved):
+        sys.modules.pop(key, None)
+    monkeypatch.delattr(tl.extra, 'cuda', raising=False)
+    try:
+        fill_mod = importlib.import_module(f'{prefix}.fill_kv_cache')
+        cuda_kernels = importlib.import_module(prefix)
+        from lmdeploy.pytorch.kernels.cuda import fill_kv_cache, utils
+        from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p, sample_gumbel
+        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import fill_ncp_decode_clock
+
+        assert not hasattr(tl.extra, 'cuda')
+        assert callable(cuda_kernels.fill_kv_cache)
+        assert callable(cuda_kernels.rms_norm)
+        assert callable(cuda_kernels.per_channel_quant)
+        assert callable(fill_kv_cache)
+        assert callable(fill_mod.fill_kv_cache_blocked_fp8)
+        assert callable(utils.is_hopper)
+        assert callable(fill_ncp_decode_clock)
+        assert callable(filter_top_k_top_p)
+        assert callable(sample_gumbel)
+    finally:
+        for key in [k for k in sys.modules if k == prefix or k.startswith(f'{prefix}.')]:
+            sys.modules.pop(key, None)
+        sys.modules.update(saved)
+        parent = sys.modules.get('lmdeploy.pytorch.kernels')
+        if parent is not None:
+            if prefix in saved:
+                setattr(parent, 'cuda', saved[prefix])
+            elif hasattr(parent, 'cuda'):
+                delattr(parent, 'cuda')
 
 
 def test_gdn_derived_cache_refresh_in_place_under_inference_mode():

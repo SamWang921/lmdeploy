@@ -181,7 +181,7 @@ class NCPModel(nn.Module):
         predicted, predictor_bank = predictor(
             pooled, self.mudd.routes['predictor'], layouts[1], gdn_metadata[1], mla_metadata[1],
             state_caches, block_caches, self.gdn_workspace, (pooled_bank,))
-        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state.project_heads)
+        concepts = predict_concept(predicted, self.prediction_heads, self.codebooks, self.concept_state)
         for checkpoint in checkpoints:
             checkpoint.save_latest(concept_state, concepts, predictor_bank)
         aligned, aligned_bank = self.concept_state.align(concepts, predictor_bank, concept_state, concept_metadata)
@@ -357,7 +357,7 @@ class NCPForCausalLM(nn.Module, DeployModelMixin, NCPGraphMixin):
         """Project selected hidden rows without modifying recurrent state."""
         if not self._weights_ready:
             raise RuntimeError('NCP requires a complete weight load before computing logits.')
-        if not hidden_states.is_cuda:
+        if hidden_states.device.type == 'cpu':
             return self.lm_head(hidden_states)
 
         # Keep BF16 operands but avoid rounding close vocabulary scores before ranking or normalization.

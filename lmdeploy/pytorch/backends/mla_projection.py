@@ -22,8 +22,20 @@ class MLAProjectionWeights:
     q_norm_gain: Tensor | None = None
     kv_norm_gain: Tensor | None = None
 
+    @property
+    def kv_lora_rank(self):
+        return self.kv_norm.shape[0]
+
+    @property
+    def qk_pos_emb_head_dim(self):
+        return self.q_pos_norm.shape[0]
+
 
 class MLAProjectionImpl(ABC):
+    def supports_dynamic_decode(self, config) -> bool:
+        """Whether captured MLA reads the current KV length and page table at replay."""
+        return False
+
     def supports_compact(self, dtype, config) -> bool:
         return False
 

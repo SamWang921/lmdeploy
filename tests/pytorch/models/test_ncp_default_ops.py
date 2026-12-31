@@ -5,6 +5,8 @@ Tests that need the Ascend backend module self-skip when torch_npu is
 unavailable (see ``test_ascend_gating_and_compact_attention_metadata``).
 """
 
+import importlib.util
+from dataclasses import replace as replace_meta
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +16,12 @@ from test_ncp_cache import make_inputs
 from test_ncp_concept import reference_align, reference_pool
 from torch.nn import functional as F
 
+from lmdeploy.pytorch.backends.ascend import AscendOpsBackend
+from lmdeploy.pytorch.backends.ascend import concept_state as ascend_concept
+from lmdeploy.pytorch.backends.ascend import gated_delta_chunk as ascend_gdn
+from lmdeploy.pytorch.backends.ascend import mla_projection as ascend_mla
+from lmdeploy.pytorch.backends.ascend.cache import AscendCacheBackend
+from lmdeploy.pytorch.backends.ascend.mudd import AscendSelfMuddImpl
 from lmdeploy.pytorch.backends.concept_injection import ConceptInjectionBuildSpec
 from lmdeploy.pytorch.backends.concept_state import ConceptState, ConceptStateBuildSpec
 from lmdeploy.pytorch.backends.default import DefaultOpsBackend
@@ -21,7 +29,7 @@ from lmdeploy.pytorch.backends.default.concept_injection import DefaultConceptIn
 from lmdeploy.pytorch.backends.default.concept_state import DefaultConceptStateImpl
 from lmdeploy.pytorch.backends.default.gated_delta_chunk import DefaultGatedDeltaChunkImpl
 from lmdeploy.pytorch.backends.default.mla_projection import DefaultMLAProjectionImpl
-from lmdeploy.pytorch.backends.default.mudd import DefaultCrossMuddImpl, DefaultSelfMuddImpl
+from lmdeploy.pytorch.backends.default.mudd import DefaultCrossMuddImpl, DefaultSelfMuddImpl, _cached_float
 from lmdeploy.pytorch.backends.default.ncp_sampling import DefaultNCPSamplingImpl
 from lmdeploy.pytorch.backends.default.residual_mlp import DefaultResidualMLPImpl
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
@@ -29,6 +37,7 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkMetadata,
     GatedDeltaChunkState,
     GatedDeltaChunkWeights,
+    GatedDeltaDecodeMetadata,
 )
 from lmdeploy.pytorch.backends.mla_projection import MLAProjectionBuildSpec, MLAProjectionWeights
 from lmdeploy.pytorch.backends.mudd import (
@@ -39,7 +48,11 @@ from lmdeploy.pytorch.backends.mudd import (
 )
 from lmdeploy.pytorch.backends.ncp_sampling import NCPSamplingBuildSpec
 from lmdeploy.pytorch.backends.residual_mlp import ResidualMLPBuildSpec
+from lmdeploy.pytorch.config import CacheConfig
 from lmdeploy.pytorch.configurations import ncp as ncp_cfg
+from lmdeploy.pytorch.kernels.ascend.triton_ops import ncp_concept_state as concept_kernels
+from lmdeploy.pytorch.kernels.default.ncp_decode_clock import _fill_ncp_decode_clock_torch
+from lmdeploy.pytorch.models.ncp.cache import validate_cache_config
 from lmdeploy.pytorch.models.ncp.layers import NCPMLAttention, NCPNorm
 from lmdeploy.pytorch.models.ncp.metadata import NCPMetadata, build_concept_metadata
 
@@ -53,7 +66,7 @@ def _rms(x, weight=None, eps=1e-6, zero_centered=False):
     return xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps) * gain
 
 
-def test_default_backend_registers_all_ncp_specs():
+def test_backends_register_all_ncp_specs():
     specs = [
         (ConceptInjectionBuildSpec(), DefaultConceptInjectionImpl),
         (ConceptStateBuildSpec(), DefaultConceptStateImpl),
@@ -68,13 +81,15 @@ def test_default_backend_registers_all_ncp_specs():
     ]
     for spec, impl in specs:
         assert isinstance(DefaultOpsBackend.build_op(spec), impl)
+        native = type(AscendOpsBackend.build_op(spec))
+        assert native.__name__ == impl.__name__.replace('Default', 'Ascend')
+        assert native.__module__.startswith('lmdeploy.pytorch.backends.ascend.')
     with pytest.raises(RuntimeError):
         DefaultOpsBackend.build_op(object())
 
 
 def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
     pytest.importorskip('torch_npu')
-    from lmdeploy.pytorch.backends.ascend.op_backend import AscendOpsBackend
 
     monkeypatch.setattr(ncp_cfg, '_has_module_spec', lambda name: name != 'dlinfer')
     ncp_cfg.check_ncp_runtime('ascend')
@@ -86,10 +101,8 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
     with pytest.raises(ImportError, match='dlinfer'):
         ncp_cfg._check_ascend_ncp_runtime('ascend')
 
-    from lmdeploy.pytorch.config import CacheConfig
     cache = CacheConfig(1, 64, 0, 8, kernel_block_size=64)
     cache.device_type = 'ascend'
-    from lmdeploy.pytorch.models.ncp.cache import validate_cache_config
     validate_cache_config(cache)
     cache.device_type = 'cpu'
     with pytest.raises(ValueError, match='CUDA or Ascend'):
@@ -166,22 +179,16 @@ def test_ascend_gating_and_compact_attention_metadata(monkeypatch):
     assert attention_meta.q_seqlens.tolist() == [1, 1, 1]
     assert attention_meta.max_q_seqlen == 1
     assert padded.positions.tolist() == [4, 0, 0]
-    from dataclasses import replace as replace_meta
     assert replace_meta(attention_meta, max_q_seqlen=3).max_q_seqlen == 3
 
 
 def test_has_module_spec_rejects_pep420_namespace_package(tmp_path, monkeypatch):
-    import importlib.util
-
-    from lmdeploy.pytorch.configurations import ncp as ncp_cfg
-
     namespace = tmp_path / 'ncp_namespace_only'
     namespace.mkdir()
     package = tmp_path / 'ncp_real_package'
     package.mkdir()
     (package / '__init__.py').write_text('', encoding='utf-8')
     monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.setattr(importlib.util, 'find_spec', importlib.util.find_spec)
     importlib.invalidate_caches()
     assert ncp_cfg._has_module_spec('ncp_namespace_only') is False
     assert ncp_cfg._has_module_spec('ncp_real_package') is True
@@ -375,11 +382,12 @@ def _mla_weights(g, heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora):
         k_content_norm=weight(qk_dim), q_pos_norm=weight(pos_dim), k_pos_norm=weight(pos_dim))
 
 
-def test_mla_projection_expanded_and_compact_attention():
+@pytest.mark.parametrize('impl', [DefaultMLAProjectionImpl, ascend_mla.AscendMLAProjectionImpl])
+def test_mla_projection_expanded_and_compact_attention(impl):
     g = torch.Generator().manual_seed(11)
     heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora = 2, 4, 4, 8, 8, 16, 8
     w = _mla_weights(g, heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora)
-    op = DefaultMLAProjectionImpl()
+    op = impl()
     assert op.supports_compact(torch.bfloat16, object())
     assert not op.supports_compact(torch.float16, object())
     assert op.prepare_compact_plan(None, 4, (), ()) is None
@@ -573,132 +581,12 @@ def test_ncp_sampling_default_cpu():
     assert sampler.sample_gumbel(logits, seeds, offsets).tolist() == [887, 3712, 80, 797, 699, 1264, 2306]
 
 
-# ---------------------------------------------------------------------------
-# Cross-step record-index cache (decode read window): warm/cold/verify/capture
-# behaviour of the flat-index cache used by the compact decode path.
-# ---------------------------------------------------------------------------
-
-
-def _patch_idx_cache_envs(monkeypatch, **overrides):
-    from lmdeploy.pytorch import envs as _envs
-
-    values = dict(ncp_idx_cache_disable=False,
-                  ncp_idx_cache_verify=False,
-                  ncp_idx_min_window=0)
-    values.update(overrides)
-    for name, value in values.items():
-        monkeypatch.setattr(_envs, name, value, raising=False)
-
-
-def _idx_registry_key(blocks, page_size, rows):
-    return (0, page_size, tuple(blocks.shape), rows)
-
-
-def test_record_index_cache_matches_from_scratch_rebuild(monkeypatch):
-    from lmdeploy.pytorch.backends.default.mla_projection import (
-        _IDX_STATE_REGISTRY,
-        _cold_record_index,
-        _decode_idx_state,
-    )
-
-    _patch_idx_cache_envs(monkeypatch)
-    page_size, rows = 4, 2
-    blocks = torch.tensor([[3, 7, 1], [5, 9, 2]], dtype=torch.int32)
-    _IDX_STATE_REGISTRY.pop(_idx_registry_key(blocks, page_size, rows), None)
-
-    # Cold build: fill the whole table from the live block table.
-    meta = object()
-    idx = _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.long), page_size,
-                            [7, 3], meta, False, 0)
-    assert idx is not None
-    reference = _cold_record_index(blocks, page_size, rows, idx.shape[1], blocks.device)
-    assert torch.equal(idx, reference)
-
-    # Warm step: per-row totals grow by exactly one; one new column per row.
-    meta2 = object()
-    idx2 = _decode_idx_state(blocks, torch.tensor([8, 4], dtype=torch.long), page_size,
-                             [8, 4], meta2, False, 0)
-    assert idx2 is idx
-    reference = _cold_record_index(blocks, page_size, rows, 9, blocks.device)
-    assert torch.equal(idx[:, :9], reference[:, :9])
-
-
-def test_record_index_cache_verify_detects_page_remap(monkeypatch):
-    from lmdeploy.pytorch.backends.default.mla_projection import (
-        _IDX_STATE_REGISTRY,
-        _decode_idx_state,
-    )
-
-    _patch_idx_cache_envs(monkeypatch)
-    page_size, rows = 4, 2
-    blocks = torch.tensor([[3, 7, 1], [5, 9, 2]], dtype=torch.int32)
-    _IDX_STATE_REGISTRY.pop(_idx_registry_key(blocks, page_size, rows), None)
-    meta = object()
-    assert _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.long), page_size,
-                             [7, 3], meta, False, 0) is not None
-
-    # Remap a live page id between steps; verify mode must reject the warm
-    # extension instead of silently serving stale slots.
-    _patch_idx_cache_envs(monkeypatch, ncp_idx_cache_verify=True)
-    blocks[0, 1] = 11
-    with pytest.raises(AssertionError, match='record-index'):
-        _decode_idx_state(blocks, torch.tensor([8, 4], dtype=torch.long), page_size,
-                          [8, 4], object(), False, 0)
-
-
-def test_record_index_cache_capture_requires_min_width(monkeypatch):
-    from lmdeploy.pytorch.backends.default.mla_projection import (
-        _IDX_STATE_REGISTRY,
-        _decode_idx_state,
-    )
-
-    _patch_idx_cache_envs(monkeypatch)
-    page_size, rows = 4, 2
-    blocks = torch.tensor([[3, 7, 1], [5, 9, 2]], dtype=torch.int32)
-    _IDX_STATE_REGISTRY.pop(_idx_registry_key(blocks, page_size, rows), None)
-
-    # Capture needs a cache at least as wide as the graph read window; a
-    # narrower table must fall back (caller keeps the per-step rebuild).
-    assert _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.long), page_size,
-                             [7, 3], object(), True, 64) is None
-    # A wide-enough request cold-builds and is adopted for capture.
-    idx = _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.long), page_size,
-                            [7, 3], object(), True, 8)
-    assert idx is not None and idx.shape[1] >= 8
-
-
-def test_record_index_cache_disable_and_rebuild_fallback(monkeypatch):
-    from lmdeploy.pytorch.backends.default.mla_projection import (
-        _IDX_STATE_REGISTRY,
-        _decode_idx_state,
-    )
-
-    _patch_idx_cache_envs(monkeypatch, ncp_idx_cache_disable=True)
-    page_size, rows = 4, 2
-    blocks = torch.tensor([[3, 7, 1], [5, 9, 2]], dtype=torch.int32)
-    _IDX_STATE_REGISTRY.pop(_idx_registry_key(blocks, page_size, rows), None)
-    assert _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.long), page_size,
-                             [7, 3], object(), False, 0) is None
-    # Malformed inputs also fall back instead of raising.
-    _patch_idx_cache_envs(monkeypatch)
-    assert _decode_idx_state(blocks, torch.tensor([7, 3], dtype=torch.int64), page_size,
-                             [7], object(), False, 0) is None
-
-
-def test_mla_decode_index_cache_disabled_by_default_across_concept_steps(monkeypatch):
-    from lmdeploy.pytorch import envs as _envs
-    from lmdeploy.pytorch.backends.default import mla_projection as default_mla
-
-    # Regression for the Predictor/concept clock: active requests can change
-    # between decode steps while their per-row concept histories still grow by
-    # exactly one. Cross-step index reuse must be off by default, so step 2
-    # reads request B's page table instead of stale request A indices.
-    assert _envs.ncp_idx_cache_disable is True
-
+def test_mla_predictor_reads_live_page_table():
+    # Two steps can have incrementing lengths but belong to different requests.
     g = torch.Generator().manual_seed(17)
     heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora = 2, 4, 4, 4, 8, 16, 8
     w = _mla_weights(g, heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora)
-    op = DefaultMLAProjectionImpl()
+    op = ascend_mla.AscendMLAProjectionImpl()
     page_size, npages = 4, 8
     pages0 = (torch.randn(npages, page_size, 1, rank + pos_dim, generator=g) * 0.1).bfloat16()
     scales0 = torch.rand(npages, page_size, heads, generator=g)
@@ -714,33 +602,22 @@ def test_mla_decode_index_cache_disabled_by_default_across_concept_steps(monkeyp
     blocks_a = torch.tensor([[0, 1]], dtype=torch.int32)
     blocks_b = torch.tensor([[2, 3]], dtype=torch.int32)
 
-    def run_two_steps(cache_disabled):
-        default_mla._IDX_STATE_REGISTRY.clear()
-        monkeypatch.setattr(_envs, 'ncp_idx_cache_disable', cache_disabled, raising=False)
-        pages, scales = pages0.clone(), scales0.clone()
-        meta_a = SimpleNamespace(block_offsets=blocks_a, kv_seqlens=torch.tensor([2], dtype=torch.int32))
-        op.forward_compact(q_a, k_a, torch.tensor([1]), inv_freq, factor, w, key_weight,
-                           pages, scales, meta_a, (1,), (1,))
-        meta_b = SimpleNamespace(block_offsets=blocks_b, kv_seqlens=torch.tensor([3], dtype=torch.int32))
-        return op.forward_compact(q_b, k_b, torch.tensor([2]), inv_freq, factor, w, key_weight,
-                                  pages, scales, meta_b, (2,), (1,))
-
-    # Default configuration (cache disabled) and explicit disabled reference
-    # must read B's page-table slots in step 2.
-    default_out = run_two_steps(_envs.ncp_idx_cache_disable)
-    reference_out = run_two_steps(True)
-    torch.testing.assert_close(default_out, reference_out, rtol=0, atol=0)
-    monkeypatch.setattr(_envs, 'ncp_idx_cache_disable', True, raising=False)
-    default_mla._IDX_STATE_REGISTRY.clear()
+    pages, scales = pages0.clone(), scales0.clone()
+    meta_a = SimpleNamespace(block_offsets=blocks_a, kv_seqlens=torch.tensor([2], dtype=torch.int32))
+    op.forward_compact(q_a, k_a, torch.tensor([1]), inv_freq, factor, w, key_weight,
+                       pages, scales, meta_a, (1,), (1,))
+    meta_b = SimpleNamespace(block_offsets=blocks_b, kv_seqlens=torch.tensor([3], dtype=torch.int32))
+    args = (q_b, k_b, torch.tensor([2]), inv_freq, factor, w, key_weight)
+    out = op.forward_compact(*args, pages, scales, meta_b, (2,), (1,))
+    expected = DefaultMLAProjectionImpl().forward_compact(*args, pages0, scales0, meta_b, (2,), (1,))
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 def test_mla_graph_padded_decode_masks_cache_writes(monkeypatch):
-    from lmdeploy.pytorch.backends.default import mla_projection as default_mla
-
     g = torch.Generator().manual_seed(23)
     heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora = 2, 4, 4, 8, 8, 16, 8
     w = _mla_weights(g, heads, qk_dim, pos_dim, v_dim, rank, hidden, q_lora)
-    op = DefaultMLAProjectionImpl()
+    op = ascend_mla.AscendMLAProjectionImpl()
     page_size, npages = 4, 8
     pages = (torch.randn(npages, page_size, 1, rank + pos_dim, generator=g) * 0.1).bfloat16()
     scales = torch.rand(npages, page_size, heads, generator=g)
@@ -760,7 +637,7 @@ def test_mla_graph_padded_decode_masks_cache_writes(monkeypatch):
     positions = torch.tensor([2, 1, 0, 0])
     inv_freq = torch.rand(pos_dim // 2, generator=g)
     key_weight = w.kv_up.view(heads, qk_dim + v_dim, rank)[:, :qk_dim].contiguous()
-    monkeypatch.setattr(default_mla, 'stream_capturing', lambda query: True)
+    monkeypatch.setattr(ascend_mla, 'stream_capturing', lambda query: True)
     out = op.forward_compact(query, key, positions, inv_freq, 1.346, w, key_weight,
                              pages, scales, meta, (2, 1, 0), (1, 1, 1))
     assert out.shape == (4, heads, v_dim)
@@ -771,9 +648,7 @@ def test_mla_graph_padded_decode_masks_cache_writes(monkeypatch):
     assert not torch.equal(pages[0, 2, 0], sentinel_rec)
 
 
-def test_mudd_float_cache_identity_and_inference_mode(monkeypatch):
-    from lmdeploy.pytorch.backends.default.mudd import _cached_float
-
+def test_mudd_float_cache_identity_and_inference_mode():
     with torch.inference_mode():
         source = torch.randn(3, 4)
         cache, src = _cached_float(source, None, None)
@@ -796,9 +671,7 @@ def test_mudd_float_cache_identity_and_inference_mode(monkeypatch):
 
 
 def test_mudd_route_weight_reload_refreshes_in_place_under_inference_mode():
-    from lmdeploy.pytorch.backends.mudd import SelfMuddWeights
-
-    impl = DefaultSelfMuddImpl(SelfMuddBuildSpec(2, 4, 1e-6))
+    impl = AscendSelfMuddImpl(SelfMuddBuildSpec(2, 4, 1e-6))
     w1, w2 = torch.randn(8, 4), torch.randn(8, 8)
     router_norm = torch.zeros(4)
     source_norm = torch.zeros(4)
@@ -819,7 +692,6 @@ def test_mudd_route_weight_reload_refreshes_in_place_under_inference_mode():
 
 
 def test_ascend_decode_save_mask_and_copy():
-    from lmdeploy.pytorch.backends.ascend.cache import AscendCacheBackend
 
     history = torch.tensor([62, 62, 62, 62, 64, 60, 0])
     lengths = torch.tensor([4, 4, 4, 4, 4, 3, 64])
@@ -845,7 +717,6 @@ def test_ascend_decode_save_mask_and_copy():
 
 
 def test_fill_ncp_decode_clock_torch_fallback():
-    from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import _fill_ncp_decode_clock_torch
 
     clock = SimpleNamespace(
         positions=torch.zeros(4, dtype=torch.long),
@@ -863,3 +734,85 @@ def test_fill_ncp_decode_clock_torch_fallback():
     assert slots.tolist() == [3, 2, 0, 0]
     assert routing.tolist() == [[-1, -2, -3, 5], [-1, -2, -3, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
     assert row_index.tolist() == [0, 1, 0, 0]
+
+
+def test_ascend_carry_only_step_and_empty_alignment(monkeypatch):
+    op = ascend_concept.AscendConceptStateImpl()
+    hidden = torch.randn(2, 8)
+    state = ConceptState(torch.zeros(3, 3, 8), torch.zeros(3, 3, 1, 8),
+                         torch.randn(3, 8), torch.randn(3, 1, 8))
+    metadata = SimpleNamespace(pool_rows=torch.empty((0, 4), dtype=torch.long), pool_slots=torch.empty(0),
+                               carry_rows=torch.tensor([[0, -4, -4], [1, -4, -4]]), carry_slots=torch.tensor([2, 1]),
+                               aligned_rows=torch.tensor([-3, -2]), last_rows=torch.empty(0),
+                               latest_slots=torch.empty(0))
+    updates = []
+
+    def update(values, carry, rows, slots):
+        updates.append(values)
+        carry[slots, 0] = values[rows[:, 0]]
+
+    monkeypatch.setattr(ascend_concept, 'fused_update_carry', update)
+    pooled, bank = op.pool(hidden, (hidden + 1,), state, metadata)
+    assert pooled.shape == bank[0].shape == (0, 8)
+    assert len(updates) == 2
+    assert torch.equal(state.encoder_pool[[2, 1], 0], hidden)
+    assert torch.equal(state.encoder_bank_pool[[2, 1], 0, 0], hidden + 1)
+
+    def align(values, latest, choices, out, *args, **kwargs):
+        assert values.data_ptr() != 0
+        out.copy_(latest[-choices - 1])
+
+    monkeypatch.setattr(concept_kernels, 'align_source_kernel', {(1, 2): align})
+    aligned, sources = op.align(pooled, bank, state, metadata)
+    assert torch.equal(aligned, state.latest_concept[[2, 1]])
+    assert torch.equal(sources[0], state.latest_predictor_bank[[2, 1], 0])
+
+
+def test_ascend_temperature_in_place_and_codebooks():
+    scores = torch.randn(4, 15)
+    temperature = torch.tensor([0, 1, 0.5, 2], dtype=torch.bfloat16)
+    expected = DefaultNCPSamplingImpl().apply_temperature(scores.clone(), temperature)
+    result = AscendOpsBackend.build_op(NCPSamplingBuildSpec()).apply_temperature(scores, temperature)
+    assert result is scores and torch.equal(result, expected)
+    books = torch.randn(3, 5, 4)
+    composed = AscendOpsBackend.build_op(ConceptStateBuildSpec()).compose_codebooks(scores, books)
+    assert torch.equal(composed, DefaultConceptStateImpl().compose_codebooks(scores, books))
+
+
+def test_ascend_mla_prefill_crosses_chunk_and_page_boundaries():
+    gen = torch.Generator().manual_seed(57)
+    heads, qk, pos, value, rank, hidden = 2, 4, 4, 8, 8, 16
+    history, count, page_size = 21, 137, 16
+    weights = _mla_weights(gen, heads, qk, pos, value, rank, hidden, 8)
+    key_weight = weights.kv_up.view(heads, qk + value, rank)[:, :qk].contiguous()
+    pages = torch.randn(10, page_size, 1, rank + pos, generator=gen).bfloat16()
+    scales = torch.rand(10, page_size, heads, generator=gen)
+    meta = SimpleNamespace(block_offsets=torch.randperm(10, generator=gen)[None].int())
+    q, k = torch.randn(2, count, hidden, generator=gen).bfloat16()
+    args = (q, k, torch.arange(history, history + count), torch.rand(pos // 2, generator=gen),
+            1.346, weights, key_weight)
+    expected = DefaultMLAProjectionImpl().forward_compact(
+        *args, pages.clone(), scales.clone(), meta, (history,), (count,))
+    actual = ascend_mla.AscendMLAProjectionImpl().forward_compact(
+        *args, pages, scales, meta, (history,), (count,))
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=1e-4)
+
+
+def test_ascend_gdn_torch_decode_preserves_padding(monkeypatch):
+    spec, weights, gen = _gdn_fixture()
+    q, k, v = torch.randn(3, 4, 8, generator=gen).bfloat16()
+    conv = torch.randn(4, 32, 3, generator=gen).bfloat16()
+    rec = torch.randn(4, 4, 4, 4, generator=gen)
+    conv[0].fill_(float('nan'))
+    rec[0].fill_(float('nan'))
+    state = GatedDeltaChunkState(conv.clone(), rec.clone())
+    expected_state = GatedDeltaChunkState(conv, rec)
+    meta = GatedDeltaDecodeMetadata(torch.tensor([2, 0, 1, 0]))
+    expected = DefaultGatedDeltaChunkImpl(spec).forward(q, k, v, weights, expected_state, meta, None)
+    monkeypatch.setattr(ascend_gdn, 'stream_capturing', lambda _: True)
+    monkeypatch.setattr(ascend_gdn, 'gdn_decode_batched_state_update', None)
+    monkeypatch.setattr(ascend_gdn, 'gather_masked_rows', None)
+    actual = ascend_gdn.AscendGatedDeltaChunkImpl(spec).forward(q, k, v, weights, state, meta, None)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(state.conv_state, conv, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(state.recurrent_state, rec, rtol=0, atol=0, equal_nan=True)

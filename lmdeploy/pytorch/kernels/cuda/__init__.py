@@ -1,34 +1,25 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-import triton.language as tl
-
-# Triton-Ascend's bundled Triton fork does not ship ``tl.extra.cuda``.
-# Importing this shared kernel package from Ascend paths (e.g.
-# ``kernels.cuda.step_metadata.fill_ncp_decode_inputs``) must not fail at
-# module import time; the CUDA-only kernels are never launched on NPU.
-if not hasattr(tl.extra, 'cuda'):
-    class _MissingLibdevice:
-        def __getattr__(self, name):
-            return None
-
-    class _MissingCudaExtra:
-        libdevice = _MissingLibdevice()
-
-        def __getattr__(self, name):
-            return None
-
-    tl.extra.cuda = _MissingCudaExtra()
+import importlib
 
 from ..default.w8a8_kernels import per_channel_quant
 from .apply_rotary_pos_emb import apply_rotary_pos_emb
 from .fill_kv_cache import fill_kv_cache
-from .flashattention import flash_attn_varlen_func
 from .flatten_kv_cache import flatten_kv_cache
 from .moe.fused_moe import fused_moe
-from .moe.w8a8 import fused_moe_w8a8
 from .multinomial_sampling import multinomial_sampling
-from .pagedattention import flash_attn_with_kvcache
 from .rms_norm import rms_norm
-from .w8a8_triton_kernels import matmul_kernel_dynamic_quant, per_token_quant_int8, rms_norm_dynamic_quant
+
+# Defer modules that bind ``tl.extra.cuda.libdevice`` at import time so
+# non-CUDA Triton builds (such as Triton-Ascend) can import shared helpers
+# under ``lmdeploy.pytorch.kernels.cuda`` without monkeypatching Triton.
+_LAZY_EXPORTS = {
+    'flash_attn_varlen_func': ('.flashattention', 'flash_attn_varlen_func'),
+    'flash_attn_with_kvcache': ('.pagedattention', 'flash_attn_with_kvcache'),
+    'fused_moe_w8a8': ('.moe.w8a8', 'fused_moe_w8a8'),
+    'matmul_kernel_dynamic_quant': ('.w8a8_triton_kernels', 'matmul_kernel_dynamic_quant'),
+    'per_token_quant_int8': ('.w8a8_triton_kernels', 'per_token_quant_int8'),
+    'rms_norm_dynamic_quant': ('.w8a8_triton_kernels', 'rms_norm_dynamic_quant'),
+}
 
 __all__ = [
     'apply_rotary_pos_emb',
@@ -45,3 +36,17 @@ __all__ = [
     'flatten_kv_cache',
     'fused_moe_w8a8',
 ]
+
+
+def __getattr__(name: str):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+    mod_name, attr_name = target
+    value = getattr(importlib.import_module(mod_name, __name__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

@@ -1,10 +1,38 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 """Ascend cache layouts and local cache primitives."""
 
+from collections.abc import Sequence
+from contextlib import contextmanager
+
 import torch
 
 from ...engine.cache_engine.layout import CacheAllocation, ContiguousBlockCacheLayout, ContiguousStateCacheLayout
 from ..default.cache import DefaultCacheBackend, TorchBlockCacheCopy
+
+
+def _save_view_cpu(view: torch.Tensor) -> torch.Tensor:
+    """Snapshot a borrowed slice to host memory without full-pool device temporaries."""
+    if view.is_contiguous():
+        return view.to('cpu', copy=True)
+    return torch.stack([_save_view_cpu(row) for row in view], dim=0)
+
+
+def _zero_view(view: torch.Tensor) -> None:
+    """Zero a borrowed slice via contiguous outer rows to avoid pool-sized view temporaries."""
+    if view.is_contiguous():
+        view.zero_()
+        return
+    for row in view:
+        _zero_view(row)
+
+
+def _copy_view(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """Restore a borrowed slice via contiguous outer rows to avoid pool-sized view temporaries."""
+    if dst.is_contiguous():
+        dst.copy_(src)
+        return
+    for dst_row, src_row in zip(dst, src):
+        _copy_view(dst_row, src_row)
 
 
 class AscendBlockCacheCopy(TorchBlockCacheCopy):
@@ -119,3 +147,19 @@ class AscendCacheBackend(DefaultCacheBackend):
                 continue
             for tensor, slot_axis in slot_tensors:
                 tensor.select(slot_axis, int(dst)).copy_(tensor.select(slot_axis, int(src)))
+
+    @staticmethod
+    @contextmanager
+    def borrow_warmup_views(borrowed: Sequence[torch.Tensor]):
+        """Snapshot borrowed slices to host memory via contiguous outer rows.
+
+        Avoids pool-sized device ViewCopy temporaries when zeroing or restoring strided entry_axis=1 pools on NPU.
+        """
+        saved = [_save_view_cpu(view) for view in borrowed]
+        try:
+            for view in borrowed:
+                _zero_view(view)
+            yield
+        finally:
+            for dst, src in zip(borrowed, saved):
+                _copy_view(dst, src)

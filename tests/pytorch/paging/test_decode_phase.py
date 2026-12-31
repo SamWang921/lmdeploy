@@ -159,10 +159,8 @@ def test_public_phase_scheduling_modes():
     assert PytorchEngineConfig().decode_phase_scheduling == 'align'
     for mode in ('off', 'admission', 'align'):
         assert PytorchEngineConfig(decode_phase_scheduling=mode).decode_phase_scheduling == mode
-    # Ascend resolves the default to 'off'; explicit 'align' stays opt-in.
     assert PytorchEngineConfig(device_type='ascend').decode_phase_scheduling == 'off'
-    assert PytorchEngineConfig(device_type='ascend',
-                               decode_phase_scheduling='align').decode_phase_scheduling == 'align'
+    assert PytorchEngineConfig(device_type='ascend', decode_phase_scheduling='align').decode_phase_scheduling == 'align'
     with pytest.raises(ValueError, match='decode_phase_scheduling'):
         PytorchEngineConfig(decode_phase_scheduling='unknown')
 
@@ -220,7 +218,7 @@ def _observability_fake_engine(mode='align', period=4, dp=1, spec_decoding=False
     )
 
 
-def _observability_inputs_maker(mode, device_type='cuda'):
+def _observability_inputs_maker(mode):
     from lmdeploy.pytorch.config import EngineRole
     from lmdeploy.pytorch.engine.inputs_maker import InputsMakerAsync, InputsMakerConfig
 
@@ -228,7 +226,7 @@ def _observability_inputs_maker(mode, device_type='cuda'):
         max_batches=8, max_prefill_token_num=4096, role=EngineRole.Hybrid,
         block_size=64, kernel_block_size=64, window_size=-1,
         enable_prefix_caching=False, prefix_cache_decode_state_interval=0,
-        decode_phase_scheduling=mode, device_type=device_type)
+        decode_phase_scheduling=mode)
     dummy = SimpleNamespace(device_type='cpu')
     return InputsMakerAsync(
         executor=dummy,
@@ -245,10 +243,7 @@ def _observability_inputs_maker(mode, device_type='cuda'):
 
 def test_effective_decode_phase_scheduling_is_derived_from_policy():
     from lmdeploy.pytorch.config import EngineRole
-    from lmdeploy.pytorch.engine.inputs_maker import (
-        get_effective_decode_phase_scheduling,
-        logger as inputs_maker_logger,
-    )
+    from lmdeploy.pytorch.engine.inputs_maker import get_effective_decode_phase_scheduling
 
     # Live InputsMakerAsync: OFF keeps the attribute but policy is None.
     off_maker = _observability_inputs_maker('off')
@@ -272,20 +267,3 @@ def test_effective_decode_phase_scheduling_is_derived_from_policy():
     live = SimpleNamespace(_engine_loop=SimpleNamespace(
         inputs_maker=SimpleNamespace(effective_decode_phase_scheduling='admission')))
     assert get_effective_decode_phase_scheduling(live) == 'admission'
-
-    # WARN only for explicit Ascend align (CUDA default align is silent).
-    warnings = []
-    orig_warning = inputs_maker_logger.warning
-    inputs_maker_logger.warning = lambda msg, *args, **kwargs: warnings.append(msg)
-    try:
-        _observability_inputs_maker('off', 'ascend')
-        _observability_inputs_maker('admission', 'ascend')
-        assert warnings == []
-        _observability_inputs_maker('align', 'cuda')
-        assert warnings == []
-        _observability_inputs_maker('align', 'ascend')
-    finally:
-        inputs_maker_logger.warning = orig_warning
-    assert len(warnings) == 1
-    assert '-23 questions' in warnings[0] and '-38 questions' in warnings[0]
-    assert 'explicit opt-in' in warnings[0]

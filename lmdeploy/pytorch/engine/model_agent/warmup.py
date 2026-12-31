@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.config import CacheConfig, ModelConfig
 from lmdeploy.pytorch.engine.cache_engine import CacheEngine, StateCacheEngine
 from lmdeploy.pytorch.engine.cache_engine.plan import BlockCachePlan
@@ -102,10 +103,7 @@ def warmup_stateful_graphs(samples, cache, state, forward):
     slots = max(len(x[0]) for x in layouts)
     borrowed = [pool.tensor.narrow(pool.entry_axis, 1, count)
                 for pools, count in ((blocks, pages), (states, slots)) for pool in pools]
-    saved = [view.clone() for view in borrowed]
-    try:
-        for view in borrowed:
-            view.zero_()
+    with get_backend().get_cache_backend().borrow_warmup_views(borrowed):
         for histories, counts, decoding, widths in layouts:
             batch = len(counts)
             ids = tuple(range(1, batch + 1))
@@ -122,6 +120,3 @@ def warmup_stateful_graphs(samples, cache, state, forward):
                                  sum_kv_seqlen=sum(info.prompt_lengths), sequence_info=info,
                                  state_offsets=torch.tensor(ids, device=device))
             forward(inputs)
-    finally:
-        for dst, src in zip(borrowed, saved):
-            dst.copy_(src)

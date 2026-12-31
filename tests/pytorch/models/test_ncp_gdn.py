@@ -7,6 +7,7 @@ import torch
 from test_ncp import make_config, make_model
 from test_ncp_cache import make_inputs
 
+from lmdeploy.pytorch import envs
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaChunkMetadata
 from lmdeploy.pytorch.config import CacheConfig
 from lmdeploy.pytorch.configurations import AutoModelConfigBuilder
@@ -199,8 +200,7 @@ def test_full_prefill_matches_chunked_prefill_and_decode(monkeypatch):
     recurrent = gated_delta_rule.fused_recurrent_gated_delta_rule
     checked_steps = []
 
-    from lmdeploy.pytorch import envs as _envs
-    expected_state_dtype = torch.float32 if _envs.ncp_fp32_gdn_state else torch.bfloat16
+    expected_state_dtype = torch.float32 if envs.fp32_gdn_state else torch.bfloat16
 
     def check_step(q, k, v, g, beta, **kwargs):
         slots = kwargs['state_indices']
@@ -850,7 +850,6 @@ def test_zero_centered_rms_norm_te_parity():
 def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
     from itertools import accumulate
 
-    from lmdeploy.pytorch import envs as _envs
     from lmdeploy.pytorch.backends.cuda.graph_runner.gated_delta import ColdGatedDeltaGraphs
     from lmdeploy.pytorch.backends.cuda.graph_runner.piecewise import piecewise_graph_execution
     from lmdeploy.pytorch.backends.graph_runner import prefill_preparation_scope
@@ -861,7 +860,7 @@ def test_fp32_recurrent_state_prefill_append_decode_and_cold_graph(monkeypatch):
         indexed_chunk_state,
     )
 
-    monkeypatch.setattr(_envs, 'ncp_fp32_gdn_state', True)
+    monkeypatch.setattr(envs, 'fp32_gdn_state', True)
     model, cfg, cache, full_state = make_gdn_model(rows=384, requests=8)
     incremental = StateCacheEngine(cache, cfg)
     layer = model.model.encoder.layers[0].attention

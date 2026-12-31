@@ -1,23 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Fused Triton gather/scatter for GDN decode state IO.
-
-Replaces the per-layer decode-capture chain in
-``backends/default/gated_delta_chunk.py::_decode_capturing``:
-
-- ``conv_state[idx]`` + ``torch.where(row_mask, ., 0)``        (2 kernels)
-- ``recurrent_state[idx]`` + ``torch.where(state_mask, ., 0)``  (2 kernels)
-- ``torch.where(row_mask, new_hist, gathered)`` + ``conv_state.index_copy_``
-- ``torch.where(state_mask, new_rec, gathered)`` + ``recurrent_state.index_copy_``
-
-by two masked-gather and two masked-scatter kernels (one per state tensor).
-The kernels are pure data movement: values are copied verbatim, slot-0 rows
-read as zeros (gather) / are skipped (scatter), so results are bit-exact vs
-the eager chain. Slot 0 (the reserved zero state) is never written, which is
-strictly safer than the baseline (it rewrote the gathered slot-0 originals).
-
-No host-side data-dependent control flow; grid depends only on shapes, so
-the kernels are ACLGraph/NPUGraph capture safe.
-"""
+"""GDN state I/O for graph decode. Slot zero reads as zero and discards writes."""
 import torch
 import triton
 import triton.language as tl
@@ -99,8 +81,6 @@ def scatter_masked_rows(state: torch.Tensor, idx: torch.Tensor, rows: torch.Tens
         # still net fewer kernels than the eager where+index_copy_ chain.
         rows = rows.contiguous()
     src_row_stride = rows.reshape(num_rows, -1).stride(0)
-    src_col_stride = 0
-    inner = 1
     grid = (triton.cdiv(row_elems, _BLOCK), num_rows)
     scatter_masked_kernel[grid](flat, idx, rows, row_elems, flat.stride(0), src_row_stride,
                                 BLOCK=_BLOCK, num_warps=4)

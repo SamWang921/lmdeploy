@@ -1,11 +1,13 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""GDN edge-case regressions: skew guard, cache refresh hooks, frontend conv."""
+"""GDN edge-case regressions: skew guard, cache refresh and state isolation."""
+import importlib
+import sys
+from types import SimpleNamespace
+
+import pytest
 import torch
 
-from lmdeploy.pytorch.backends.default.gated_delta_chunk import (
-    DefaultGatedDeltaChunkImpl,
-    _fla_npu_supported,
-)
+from lmdeploy.pytorch.backends.ascend import gated_delta_chunk as gdn
 from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
@@ -15,33 +17,71 @@ from lmdeploy.pytorch.backends.gated_delta_chunk import (
 
 
 def test_gdn_prefill_skew_batch_guard():
-    impl = DefaultGatedDeltaChunkImpl.__new__(DefaultGatedDeltaChunkImpl)
+    impl = gdn.AscendGatedDeltaChunkImpl
     # [4033, 1, ...] style skew: padding 4033 to 4032+64 inflates >2x
-    # relative to the per-request chunked path (each request rounded to BT=64).
+    # relative to per-request BT=64 rounding.
     assert impl._prefill_batch_skewed([4033, 2, 2, 2])
-    # Normal mixed chunked-prefill groups: raw token sum is much smaller than
-    # R * Tp, but each request's BT=64-rounded sum makes the ratio <=2x, so
-    # these must stay on the batched path (otherwise numerics regress).
     assert not impl._prefill_batch_skewed([64, 64, 64])
     assert not impl._prefill_batch_skewed([64, 16, 8])
     assert not impl._prefill_batch_skewed([32, 32, 8])
     assert not impl._prefill_batch_skewed([])
 
 
-def test_gdn_fla_npu_geometry_and_dtype_guard():
-    q = torch.zeros((4, 2, 4), dtype=torch.float32)
-    k = torch.zeros((4, 2, 4), dtype=torch.bfloat16)
-    v = torch.zeros((4, 2, 4), dtype=torch.bfloat16)
-    # Tiny KD=VD=4 geometry is rejected; bf16-only output is enforced.
-    assert not _fla_npu_supported(q, k, v, torch.bfloat16)
-    k128 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
-    v128 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
-    assert not _fla_npu_supported(q, k128, v128, torch.float32)
+def test_gdn_fla_npu_geometry_and_dtype_guard(monkeypatch):
+    monkeypatch.delenv('NCP_GDN_FLA_NPU', raising=False)
+    monkeypatch.setattr(gdn, '_fla_chunk_fwd', object())
+    q = SimpleNamespace(shape=(4, 2, 128), device=torch.device('cpu'))
+    assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    q.device = SimpleNamespace(type='npu')
+    assert gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    monkeypatch.setenv('NCP_GDN_FLA_NPU', '0')
+    assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    monkeypatch.setenv('NCP_GDN_FLA_NPU', '1')
+    assert gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+    assert not gdn._fla_npu_supported(q, q, q, torch.float32)
+    q.shape = (4, 2, 4)
+    assert not gdn._fla_npu_supported(q, q, q, torch.bfloat16)
+
+
+def test_kernels_cuda_import_without_tl_extra_cuda(monkeypatch):
+    tl = pytest.importorskip('triton.language')
+    prefix = 'lmdeploy.pytorch.kernels.cuda'
+    saved = {k: v for k, v in sys.modules.items() if k == prefix or k.startswith(f'{prefix}.')}
+    for key in list(saved):
+        sys.modules.pop(key, None)
+    monkeypatch.delattr(tl.extra, 'cuda', raising=False)
+    try:
+        fill_mod = importlib.import_module(f'{prefix}.fill_kv_cache')
+        cuda_kernels = importlib.import_module(prefix)
+        from lmdeploy.pytorch.kernels.cuda import fill_kv_cache, utils
+        from lmdeploy.pytorch.kernels.cuda.ncp.sampling import filter_top_k_top_p, sample_gumbel
+        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import fill_ncp_decode_clock
+
+        assert not hasattr(tl.extra, 'cuda')
+        assert callable(cuda_kernels.fill_kv_cache)
+        assert callable(cuda_kernels.rms_norm)
+        assert callable(cuda_kernels.per_channel_quant)
+        assert callable(fill_kv_cache)
+        assert callable(fill_mod.fill_kv_cache_blocked_fp8)
+        assert callable(utils.is_hopper)
+        assert callable(fill_ncp_decode_clock)
+        assert callable(filter_top_k_top_p)
+        assert callable(sample_gumbel)
+    finally:
+        for key in [k for k in sys.modules if k == prefix or k.startswith(f'{prefix}.')]:
+            sys.modules.pop(key, None)
+        sys.modules.update(saved)
+        parent = sys.modules.get('lmdeploy.pytorch.kernels')
+        if parent is not None:
+            if prefix in saved:
+                setattr(parent, 'cuda', saved[prefix])
+            elif hasattr(parent, 'cuda'):
+                delattr(parent, 'cuda')
 
 
 def test_gdn_derived_cache_refresh_in_place_under_inference_mode():
     spec = GatedDeltaChunkBuildSpec(2, 4, 4, 4, 4, 1e-6)
-    impl = DefaultGatedDeltaChunkImpl(spec)
+    impl = gdn.AscendGatedDeltaChunkImpl(spec)
     channels = 2 * 2 * 4 + 4 * 4
     conv = torch.randn(channels, 4, dtype=torch.bfloat16)
     dt = torch.randn(4, dtype=torch.bfloat16)
@@ -56,23 +96,15 @@ def test_gdn_derived_cache_refresh_in_place_under_inference_mode():
 
     with torch.inference_mode():
         impl.prepare_weights(weights())
-        conv_ptr = impl._f32_weights_cache[1].data_ptr()
+        conv_ptr = impl._f32_weights_cache[0].data_ptr()
         gain_ptr = impl._out_norm_gain_f32.data_ptr()
         conv.data.copy_(torch.ones_like(conv))
         output_norm.data.copy_(torch.ones_like(output_norm))
         impl.prepare_weights(weights())
-        assert impl._f32_weights_cache[1].data_ptr() == conv_ptr
+        assert impl._f32_weights_cache[0].data_ptr() == conv_ptr
         assert impl._out_norm_gain_f32.data_ptr() == gain_ptr
-        assert torch.allclose(impl._f32_weights_cache[1], torch.ones(channels, 4))
+        assert torch.allclose(impl._f32_weights_cache[0], torch.ones(channels, 4))
         assert torch.allclose(impl._out_norm_gain_f32, torch.full((4, ), 2.0))
-
-
-def test_gdn_decode_frontend_uses_pairwise_conv_order():
-    from pathlib import Path
-    path = Path('lmdeploy/pytorch/kernels/ascend/triton_ops/gdn_decode_frontend.py')
-    src = path.read_text(encoding='utf-8')
-    # pairwise conv accumulation: (tap0 + tap1) + (tap2 + tap3)
-    assert '(qh0 * wq0 + qh1 * wq1) + (qh2 * wq2 + rq * wq3)' in src
 
 
 def _gdn_step_reference(query, key, value, beta, g, s0, query_scale):
@@ -99,7 +131,7 @@ def test_gdn_fp32_state_bf16_conv_long_recurrence_and_request_isolation():
     beta = torch.rand((R, T, H), generator=gen) * 0.8 + 0.1
     g = -torch.rand((R, T, H), generator=gen) * 0.05
     s0 = torch.randn((R, H, V, K), generator=gen) * 0.1
-    impl = DefaultGatedDeltaChunkImpl.__new__(DefaultGatedDeltaChunkImpl)
+    impl = gdn.AscendGatedDeltaChunkImpl(GatedDeltaChunkBuildSpec(H, H, K, V, 4, 1e-6))
     scale = K ** -0.5
 
     out, final = impl._chunked_recurrent_b(q, k, v, beta, g, s0.clone(), scale, torch.float32)
@@ -130,7 +162,7 @@ def test_gdn_fp32_state_bf16_conv_long_recurrence_and_request_isolation():
 def test_gdn_forward_accepts_fp32_recurrent_and_bf16_conv_state():
     gen = torch.Generator().manual_seed(7)
     spec = GatedDeltaChunkBuildSpec(1, 2, 4, 4, 4, 1e-6)
-    impl = DefaultGatedDeltaChunkImpl(spec)
+    impl = gdn.AscendGatedDeltaChunkImpl(spec)
     hidden = 8
     channels = 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim
     projection = torch.randn((sum(impl.split_sizes), hidden), generator=gen).bfloat16() * 0.1
@@ -164,3 +196,48 @@ def test_gdn_forward_accepts_fp32_recurrent_and_bf16_conv_state():
     out_decode = impl.forward(q[:1], k[:1], v[:1], weights, state, decode_meta, None)
     assert out_decode.shape == (1, hidden) and torch.isfinite(out_decode.float()).all()
     assert state.recurrent_state.dtype == torch.float32
+
+
+def test_gdn_chunked_prefill_with_interior_checkpoint_matches_default():
+    from lmdeploy.pytorch.backends.default.gated_delta_chunk import DefaultGatedDeltaChunkImpl
+
+    gen = torch.Generator().manual_seed(19)
+    spec = GatedDeltaChunkBuildSpec(1, 2, 4, 4, 4, 1e-6)
+    ascend_impl = gdn.AscendGatedDeltaChunkImpl(spec)
+    default_impl = DefaultGatedDeltaChunkImpl(spec)
+    hidden, tokens = 8, 96
+    channels = 2 * spec.num_key_heads * spec.key_head_dim + spec.num_value_heads * spec.value_head_dim
+    weights = GatedDeltaChunkWeights(
+        torch.randn((sum(ascend_impl.split_sizes), hidden), generator=gen).bfloat16() * 0.1,
+        torch.randn((channels, 4), generator=gen).bfloat16() * 0.1,
+        torch.randn((spec.num_value_heads, ), generator=gen).bfloat16() * 0.1,
+        torch.randn((spec.num_value_heads, ), generator=gen).bfloat16() * 0.1,
+        torch.randn((spec.value_head_dim, ), generator=gen).bfloat16() * 0.1,
+        torch.randn((hidden, spec.num_value_heads * spec.value_head_dim), generator=gen).bfloat16() * 0.1,
+        None,
+    )
+    q = torch.randn((tokens, hidden), generator=gen).bfloat16() * 0.1
+    k = torch.randn((tokens, hidden), generator=gen).bfloat16() * 0.1
+    v = torch.randn((tokens, hidden), generator=gen).bfloat16() * 0.1
+
+    for ckpt_end in (64, 17, 2):
+        def _state():
+            return GatedDeltaChunkState(
+                conv_state=torch.zeros((4, channels, 3), dtype=torch.bfloat16),
+                recurrent_state=torch.zeros((4, spec.num_value_heads, spec.value_head_dim, spec.key_head_dim),
+                                            dtype=torch.bfloat16),
+            )
+
+        st_a, st_d = _state(), _state()
+        ckpts = {1: (ckpt_end, 2)}
+        meta_a = ascend_impl.build_metadata((0,), (0, tokens), (1,), torch.device('cpu'), checkpoints=ckpts)
+        meta_d = default_impl.build_metadata((0,), (0, tokens), (1,), torch.device('cpu'), checkpoints=ckpts)
+        out_a = ascend_impl.forward(q, k, v, weights, st_a, meta_a, None)
+        out_d = default_impl.forward(q, k, v, weights, st_d, meta_d, None)
+        torch.testing.assert_close(out_a.float(), out_d.float(), rtol=2e-2, atol=2e-2)
+        assert torch.equal(st_a.conv_state[1], st_d.conv_state[1])
+        assert torch.equal(st_a.conv_state[2], st_d.conv_state[2])
+        torch.testing.assert_close(st_a.recurrent_state[1].float(), st_d.recurrent_state[1].float(),
+                                   rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(st_a.recurrent_state[2].float(), st_d.recurrent_state[2].float(),
+                                   rtol=2e-2, atol=2e-2)

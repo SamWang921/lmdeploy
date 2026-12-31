@@ -10,8 +10,7 @@ from lmdeploy.pytorch.nn.concept_state import ConceptStateOperator
 
 def reference_pool(hidden, bank, state, metadata):
     outputs, banks = {}, {}
-    for i, (h, q, slot) in enumerate(zip(metadata.text.history_lengths, metadata.text.query_lengths,
-                                        metadata.text.state_ids)):
+    for i, (h, slot) in enumerate(zip(metadata.text.history_lengths, metadata.text.state_ids)):
         start, end = metadata.text.query_offsets[i:i + 2]
         carry = h % 4
         rows = torch.cat((state['encoder_pool'][slot, :carry], hidden[start:end]))
@@ -136,7 +135,7 @@ def test_raw_logits_codebook_and_weight_reload():
     hidden = torch.zeros(3, 16, dtype=torch.bfloat16)
     def check():
         output = predict_concept(hidden, model.model.prediction_heads, model.model.codebooks,
-                                 model.model.concept_state.project_heads)
+                                 model.model.concept_state)
         expected = torch.cat([weights[f'model.prediction_heads.{i}.bias'] @ weights[f'model.codebooks.{i}']
                               for i in range(2)]).expand_as(hidden)
         assert torch.equal(output, expected)

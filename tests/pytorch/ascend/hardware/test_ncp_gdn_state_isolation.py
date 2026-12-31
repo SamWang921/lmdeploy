@@ -3,19 +3,19 @@
 import pytest
 import torch
 
-torch_npu = pytest.importorskip('torch_npu')
-if not torch.npu.is_available():
-    pytest.skip('Ascend NPU is required', allow_module_level=True)
-
-from lmdeploy.pytorch.backends.default.gated_delta_chunk import (  # noqa: E402
-    DefaultGatedDeltaChunkImpl,
+from lmdeploy.pytorch.backends.ascend.gated_delta_chunk import (
+    AscendGatedDeltaChunkImpl,
 )
-from lmdeploy.pytorch.backends.gated_delta_chunk import (  # noqa: E402
+from lmdeploy.pytorch.backends.gated_delta_chunk import (
     GatedDeltaChunkBuildSpec,
     GatedDeltaChunkState,
     GatedDeltaChunkWeights,
     GatedDeltaDecodeMetadata,
 )
+
+pytest.importorskip('torch_npu')
+if not torch.npu.is_available():
+    pytest.skip('Ascend NPU is required', allow_module_level=True)
 
 
 def _make_weights(impl, spec, hidden, seed=13):
@@ -61,7 +61,7 @@ def test_gdn_npu_long_decode_slot_reuse_and_isolation():
     nk, nv, kd, vd, conv_k = 16, 32, 128, 128, 4
     hidden = 64
     spec = GatedDeltaChunkBuildSpec(nk, nv, kd, vd, conv_k, 1e-6)
-    impl = DefaultGatedDeltaChunkImpl(spec)
+    impl = AscendGatedDeltaChunkImpl(spec)
     weights = _make_weights(impl, spec, hidden)
     # State cache: pad slot 0 + request slots 1..3; default fp32 recurrent + bf16 conv.
     channels = 2 * nk * kd + nv * vd
@@ -104,3 +104,60 @@ def test_gdn_npu_long_decode_slot_reuse_and_isolation():
     # Reused slot C decode with fresh tokens must not disturb resident request B.
     assert torch.equal(conv_state[2], slot2_conv_ref)
     assert torch.equal(recurrent_state[2], slot2_rec_ref)
+
+
+@pytest.mark.parametrize('checkpoint_end', [64, 17, 2])
+def test_gdn_npu_chunked_prefill_with_interior_checkpoint(checkpoint_end):
+    from lmdeploy.pytorch.backends.default.gated_delta_chunk import DefaultGatedDeltaChunkImpl
+
+    nk, nv, kd, vd, conv_k = 16, 32, 128, 128, 4
+    hidden = 64
+    tokens = 96
+    spec = GatedDeltaChunkBuildSpec(nk, nv, kd, vd, conv_k, 1e-6)
+    ascend_impl = AscendGatedDeltaChunkImpl(spec)
+    default_impl = DefaultGatedDeltaChunkImpl(spec)
+    weights = _make_weights(ascend_impl, spec, hidden, seed=29)
+    channels = 2 * nk * kd + nv * vd
+
+    gen = torch.Generator().manual_seed(77)
+    q = torch.randn((tokens, hidden), generator=gen).bfloat16().to('npu') * 0.1
+    k = torch.randn((tokens, hidden), generator=gen).bfloat16().to('npu') * 0.1
+    v = torch.randn((tokens, hidden), generator=gen).bfloat16().to('npu') * 0.1
+
+    def _new_state():
+        return GatedDeltaChunkState(
+            conv_state=torch.zeros((4, channels, conv_k - 1), dtype=torch.bfloat16, device='npu'),
+            recurrent_state=torch.zeros((4, nv, vd, kd), dtype=torch.bfloat16, device='npu'),
+        )
+
+    st_ckpt = _new_state()
+    meta_ckpt = ascend_impl.build_metadata((0,), (0, tokens), (1,), q.device, checkpoints={1: (checkpoint_end, 2)})
+    out_ckpt = ascend_impl.forward(q, k, v, weights, st_ckpt, meta_ckpt, None)
+
+    st_plain = _new_state()
+    meta_plain = ascend_impl.build_metadata((0,), (0, tokens), (1,), q.device)
+    out_plain = ascend_impl.forward(q, k, v, weights, st_plain, meta_plain, None)
+
+    st_ref = _new_state()
+    meta_ref = default_impl.build_metadata((0,), (0, tokens), (1,), q.device, checkpoints={1: (checkpoint_end, 2)})
+    out_ref = default_impl.forward(q, k, v, weights, st_ref, meta_ref, None)
+
+    torch.testing.assert_close(out_ckpt.float().cpu(), out_ref.float().cpu(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(st_ckpt.conv_state[1].float().cpu(), st_ref.conv_state[1].float().cpu(),
+                               rtol=0, atol=0)
+    torch.testing.assert_close(st_ckpt.conv_state[2].float().cpu(), st_ref.conv_state[2].float().cpu(),
+                               rtol=0, atol=0)
+    torch.testing.assert_close(st_ckpt.recurrent_state[1].float().cpu(), st_ref.recurrent_state[1].float().cpu(),
+                               rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(st_ckpt.recurrent_state[2].float().cpu(), st_ref.recurrent_state[2].float().cpu(),
+                               rtol=2e-2, atol=2e-2)
+    if checkpoint_end % 64 == 0:
+        assert torch.equal(out_ckpt, out_plain)
+        assert torch.equal(st_ckpt.recurrent_state[1], st_plain.recurrent_state[1])
+
+    # Warm continuation from checkpoint slot 2 over remaining tokens matches full prefill.
+    meta_cont = ascend_impl.build_metadata((checkpoint_end,), (0, tokens - checkpoint_end), (2,), q.device)
+    out_cont = ascend_impl.forward(q[checkpoint_end:], k[checkpoint_end:], v[checkpoint_end:],
+                                   weights, st_ckpt, meta_cont, None)
+    torch.testing.assert_close(out_cont.float().cpu(), out_ckpt[checkpoint_end:].float().cpu(),
+                               rtol=2e-2, atol=2e-2)

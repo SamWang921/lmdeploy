@@ -8,8 +8,10 @@ import torch
 
 from lmdeploy.pytorch.backends import get_backend
 from lmdeploy.pytorch.backends.gated_delta_chunk import GatedDeltaDecodeMetadata
+from lmdeploy.pytorch.kernels.default.ncp_decode_clock import fill_ncp_decode_clock
 from lmdeploy.pytorch.models.utils.cudagraph import CudaGraphMixin
 
+from .graph_shapes import packed_prefill_limit, packed_prefill_samples, prefill_capture_sizes
 from .metadata import NCPRowLayout, build_concept_metadata
 
 
@@ -157,8 +159,6 @@ class NCPDecodeGraphInputs:
         return cls(step, inputs['block_offsets'].new_empty((capacity, 4), dtype=torch.long), tuple(schedulers))
 
     def fill(self, inputs):
-        from lmdeploy.pytorch.kernels.cuda.step_metadata.fill_ncp_decode_inputs import fill_ncp_decode_clock
-
         metadata = inputs['ncp_metadata']
         pages = inputs['block_offsets']
         block_size = inputs['kernel_block_size']
@@ -201,16 +201,16 @@ class NCPGraphMixin(CudaGraphMixin):
         """Return whole-model decode capture sizes in text requests."""
         return text_capture_sizes(max_batch)
 
-    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None):
+    def get_stateful_graph_samples(self, max_batch, prefill_cap, decode_sizes=None, *, prefill_sizes=None):
         """Yield prefill lengths and paired text and concept decode warmup
         samples."""
         if prefill_cap:
-            from .prefill_graph import packed_prefill_samples, prefill_capture_sizes
-
             prefill_cap = min(prefill_cap, self.model.gdn_workspace.max_rows)
-            for rows in prefill_capture_sizes(prefill_cap):
+            for rows in prefill_sizes or prefill_capture_sizes(prefill_cap):
                 yield (0,), (rows,), False
-            for lengths in packed_prefill_samples(max_batch, prefill_cap):
+            hopper = (get_backend().get_name() == 'cuda' and torch.cuda.is_available()
+                      and torch.cuda.get_device_capability() == (9, 0))
+            for lengths in packed_prefill_samples(max_batch, prefill_cap, is_hopper=hopper):
                 yield (0,) * len(lengths), lengths, False
         if decode_sizes is None:
             decode_sizes = self.get_default_decode_capture_sizes(max_batch)
@@ -219,7 +219,7 @@ class NCPGraphMixin(CudaGraphMixin):
     def create_prefill_stage_graphs(self, max_tokens):
         """Create one prefill graph manager per stack using its own row
         budget."""
-        from .prefill_graph import NCPStageGraph, packed_prefill_limit
+        from .prefill_graph import NCPStageGraph
 
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
         # Stages run sequentially against one workspace. Cold GDN captures
@@ -231,52 +231,19 @@ class NCPGraphMixin(CudaGraphMixin):
                                    max_packed_tokens=packed_limit)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
-    def create_prefill_stage_graphs_ascend(self, max_tokens):
-        """Ascend piecewise prefill stage graphs (NCP_PREFILL_PIECEWISE=1).
-
-        Mirrors the CUDA factory without the CUDA-only cold-GDN pool;
-        ``NCP_PREFILL_STAGES`` selects which stacks get plans: all (default
-        since gate_stagesall_20261226) or encoder.
-        """
-        if get_backend().get_name() != 'ascend':
-            return None
-        from lmdeploy.pytorch.backends.ascend.graph_runner.piecewise import piecewise_enabled, piecewise_stages
-        if not piecewise_enabled():
-            return None
+    def create_prefill_stage_graphs_ascend(self, max_tokens, graph_pool=None):
+        """Build one Ascend piecewise prefill plan per stage sharing one pool."""
         from .prefill_graph_ascend import AscendNCPStageGraph
 
-        stages = piecewise_stages()
         max_tokens = min(max_tokens, self.model.gdn_workspace.max_rows)
-        # NCPModel.forward unpacks exactly (encoder, predictor, decoder);
-        # non-enabled stages keep their raw stacks (plain eager path).
+        if graph_pool is None and hasattr(torch, 'npu') and torch.npu.is_available():
+            graph_pool = torch.npu.graph_pool_handle()
         return tuple(AscendNCPStageGraph(stack, self.model.mudd.routes[stack.stage],
-                                         max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)))
-                     if stages == 'all' or stack.stage == stages else stack
+                                         max(1, max_tokens // (4 if stack.stage == 'predictor' else 1)),
+                                         graph_pool=graph_pool)
                      for stack in (self.model.encoder, self.model.predictor, self.model.decoder))
 
-    # Whole-model decode buffers/hooks (make_buffers_cudagraph /
-    # fill_buffers_cudagraph / update_context_cudagraph) are backend-agnostic:
-    # on ascend the base CudaGraphMixin already dispatches them to the ascend
-    # graph runner (models/utils/cudagraph.py is_ascend branches), so the gate
-    # only needs to check the request-shape conditions below.
     _graph_backends = ('cuda', 'ascend')
-
-    def _dynamic_window_eligible(self) -> bool:
-        """Whether the compact MLA decode path will actually dispatch the
-        dynamic-window kernel inside the captured graph (device kv_seqlens /
-        block-table). Mirrors the MLA dispatch predicate so the graph gate can
-        never admit a long-context graph when Triton/the dynamic kernel is
-        unavailable and the static read-window path would truncate KV."""
-        config = getattr(self, 'config', None)
-        if config is None:
-            return False
-        from lmdeploy.pytorch.backends.default.mla_projection import (
-            dynamic_window_decode_available,
-        )
-        rank = int(getattr(config, 'kv_lora_rank', 0) or 0)
-        pos_dim = int(getattr(config, 'qk_pos_emb_head_dim', 0) or 0)
-        return dynamic_window_decode_available(rank, pos_dim, device_type='npu',
-                                               dtype=torch.bfloat16)
 
     def support_cuda_graph(self, **kwargs):
         """Check that all text requests and active concept requests can use
@@ -290,18 +257,12 @@ class NCPGraphMixin(CudaGraphMixin):
         if data is None or kwargs.get('is_dummy') or kwargs.get('inputs_embeds') is not None:
             return False
         if get_backend().get_name() == 'ascend':
-            # With the dynamic-window MLA decode kernels the captured graph
-            # reads the fill-refreshed device kv_seqlens/blocks at replay, so
-            # sequence length is no longer part of the graph key (only the
-            # page-table capacity must fit the captured buffer). Keep the
-            # legacy static read-window gate for shapes/configs that do not
-            # take the dynamic path or when explicitly disabled.
-            if not self._dynamic_window_eligible():
-                from lmdeploy.pytorch.backends.default.graph_utils import graph_read_window
-                window = graph_read_window()
-                if max(data.text.history_lengths, default=0) + 1 > window:
-                    return False
-                if max(data.concept.history_lengths, default=0) + 1 > window:
+            from lmdeploy.pytorch.backends.ascend.graph_utils import graph_read_window
+
+            longest = max(max(data.text.history_lengths, default=0), max(data.concept.history_lengths, default=0))
+            if longest + 1 > graph_read_window():
+                attention = self.model.encoder.mla_attention
+                if not attention.compact_cache or not attention.mla_projection.supports_dynamic_decode(self.config):
                     return False
         return (kwargs['input_ids'].numel() == len(data.text.query_lengths)
                 and all(q == 1 for q in data.text.query_lengths)
@@ -309,6 +270,9 @@ class NCPGraphMixin(CudaGraphMixin):
                 and all(h > 0 for h in data.concept.history_lengths))
 
     def _decode_graph_pages(self, pages_per_request, block_size):
+        # Ascend gathers the entire captured table. Grow it with live history.
+        if get_backend().get_name() == 'ascend':
+            return 0
         # Size the page *indices* for the equal share of this worker's KV pool.
         # A skewed batch can still select a wider bucket for either clock.
         stages = (self.model.encoder, self.model.predictor, self.model.decoder)

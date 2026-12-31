@@ -129,7 +129,7 @@ def test_stopping_criteria_builds_host_keep_mask_without_d2h_device_readback():
     assert crit.prefill_keep_mask == (True, False)
     assert isinstance(crit.prefill_keep_mask, tuple)
     # Step propagates the host tuple instead of building a device mask.
-    stopped, stop_pos, new_crit = crit.step(torch.zeros(2, dtype=torch.long), None,
+    stopped, _, new_crit = crit.step(torch.zeros(2, dtype=torch.long), None,
                                             inputs=SimpleNamespace(is_decoding=False))
     assert new_crit.prefill_keep_mask == (True, False)
     assert isinstance(new_crit.prefill_keep_mask, tuple)
